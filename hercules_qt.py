@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import queue
+import sys
 import threading
 import time
 import traceback
@@ -409,7 +410,7 @@ class BrowserToolBridge(QObject):
     ) -> None:
         output = [f"URL: {url}"]
         if raw_path:
-            path = Path(raw_path).expanduser()
+            path = Path(raw_path.replace("\\", "/")).expanduser()
             if not path.is_absolute():
                 path = self.dashboard.workspace / path
             path = path.resolve()
@@ -825,7 +826,7 @@ class BrowserToolBridge(QObject):
 
     def _screenshot(self, raw_path: Any) -> str:
         if raw_path:
-            path = Path(str(raw_path)).expanduser()
+            path = Path(str(raw_path).replace("\\", "/")).expanduser()
             if not path.is_absolute():
                 path = self.dashboard.workspace / path
             path = path.resolve()
@@ -1480,6 +1481,7 @@ class QtDashboard(QMainWindow):
         self._follow_active_task = True
         self._active_task_cancel_event: Optional[threading.Event] = None
         self._active_task_thread: Optional[threading.Thread] = None
+        self._endpoint_warning_shown = False
         self._context_usage: Dict[int, Dict[str, int]] = {}
         self._approval_queue: deque[Dict[str, Any]] = deque()
         self._approval_dialog_open = False
@@ -1625,7 +1627,11 @@ class QtDashboard(QMainWindow):
         self.setWindowTitle(f"Hercules {self.core.VERSION}")
         self.resize(1600, 950)
         self.setMinimumSize(1050, 650)
-        icon_path = self.core.SCRIPT_DIR / "hercules.ico"
+        icon_path = (
+            getattr(self.core, "_BUNDLE_DIR", self.core.SCRIPT_DIR) / "hercules_256.png"
+            if sys.platform == "darwin"
+            else self.core.SCRIPT_DIR / "hercules.ico"
+        )
         if icon_path.is_file():
             from PySide6.QtGui import QIcon
 
@@ -2143,6 +2149,7 @@ class QtDashboard(QMainWindow):
         self._select_task(task.id)
         cancel_event = threading.Event()
         self._active_task_cancel_event = cancel_event
+        self._endpoint_warning_shown = False
         self.execute_button.setEnabled(False)
         self.abort_button.setEnabled(True)
         self.context_bar.set_generating(True)
@@ -2305,6 +2312,12 @@ class QtDashboard(QMainWindow):
             self._append_terminal_text(f"{output}\n")
         elif event_type == "orchestrator_finished":
             self._finish_task_thread()
+        elif event_type == "llm_endpoint_unavailable":
+            if not self._endpoint_warning_shown:
+                self._endpoint_warning_shown = True
+                message = str(event.get("message", "La API configurada no está disponible."))
+                self.statusBar().showMessage("No se puede conectar con la API configurada.", 15000)
+                QMessageBox.warning(self, "Servidor LLM no disponible", message)
         elif event_type == "orchestrator_error":
             self.statusBar().showMessage(
                 "Se produjo un error inesperado al ejecutar la tarea; consulta la consola.",
@@ -2564,9 +2577,22 @@ def main(core_module: Any) -> int:
             layout = QVBoxLayout(dialog)
             ascii_title = QLabel(core_module.WelcomeDialog.ASCII_ART.strip(), dialog)
             ascii_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            ascii_title.setTextFormat(Qt.TextFormat.PlainText)
+            mono_family = core_module.CONFIG.ui_mono_font_family
+            if sys.platform == "darwin":
+                # Consolas es la fuente predeterminada de Windows, pero no está
+                # en macOS. Menlo incluye todos los caracteres del dibujo y
+                # mantiene la misma anchura para bloques y líneas.
+                mono_family = (
+                    "Menlo"
+                    if QFontDatabase.hasFamily("Menlo")
+                    else QFontDatabase.systemFont(
+                        QFontDatabase.SystemFont.FixedFont
+                    ).family()
+                )
             ascii_title.setFont(
                 QFont(
-                    core_module.CONFIG.ui_mono_font_family,
+                    mono_family,
                     core_module.CONFIG.ui_mono_font_size + 4,
                     QFont.Weight.Bold,
                 )

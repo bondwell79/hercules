@@ -9,6 +9,9 @@
 /hercules.db
 /hercules.dist
 /hercules.spec
+/build/
+/.dmg-venv/
+.DS_Store
 /modelos/*.gguf
 /workspace
 /__pycache__
