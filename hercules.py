@@ -2571,13 +2571,13 @@ def _normalize_text_newlines(content: str) -> str:
 def tool_read_file(args: Dict[str, Any]) -> str:
     path = _resolve_workspace_path(args.get("path", ""))
     offset = args.get("offset", 0)
-    length = args.get("length", 50_000)
+    length = args.get("length", 32_000)
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         return "ERROR: 'offset' debe ser un entero no negativo"
     if isinstance(length, bool) or not isinstance(length, int) or length < 0:
         return "ERROR: 'length' debe ser un entero no negativo"
-    if length > 50_000:
-        return "ERROR: 'length' no puede superar 50000 caracteres"
+    if length > 32_000:
+        return "ERROR: 'length' no puede superar 32000 caracteres"
     if not path.exists():
         return f"ERROR: el archivo no existe: {path}"
     if not path.is_file():
@@ -3321,7 +3321,7 @@ class ToolsRegistry:
                     "Los saltos CRLF/CR se normalizan a LF y los bytes UTF-8 inválidos "
                     "se sustituyen por U+FFFD. Para archivos binarios, usa read_binary_file. "
                     "Argumentos: path, offset opcional (por defecto 0), length opcional "
-                    "(por defecto 50000, máximo 50000 caracteres). Si hay más contenido, "
+                    "(por defecto 32000, máximo 32000 caracteres). Si hay más contenido, "
                     "el resultado indica el siguiente offset en puntos de código."
                 ),
                 risk=RiskLevel.SAFE,
@@ -3343,7 +3343,7 @@ class ToolsRegistry:
                         "length": {
                             "type": "integer",
                             "minimum": 0,
-                            "maximum": 50000,
+                            "maximum": 32000,
                             "description": (
                                 "Cantidad máxima de puntos de código Unicode decodificados "
                                 "que se leerán."
