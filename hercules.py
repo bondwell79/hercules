@@ -2599,13 +2599,13 @@ def tool_read_file(args: Dict[str, Any]) -> str:
 def tool_read_binary_file(args: Dict[str, Any]) -> str:
     path = _resolve_workspace_path(args.get("path", ""))
     offset = args.get("offset", 0)
-    length = args.get("length", 50_000)
+    length = args.get("length", 8_192)
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         return "ERROR: 'offset' debe ser un entero no negativo"
     if isinstance(length, bool) or not isinstance(length, int) or length < 0:
         return "ERROR: 'length' debe ser un entero no negativo"
-    if length > 50_000:
-        return "ERROR: 'length' no puede superar 50000 bytes"
+    if length > 8_192:
+        return "ERROR: 'length' no puede superar 8192 bytes"
     if not path.exists():
         return f"ERROR: el archivo no existe: {path}"
     if not path.is_file():
@@ -2793,8 +2793,8 @@ def tool_read_binary_hex(args: Dict[str, Any]) -> str:
         return "ERROR: 'offset' debe ser un entero no negativo"
     if isinstance(length, bool) or not isinstance(length, int) or length < 0:
         return "ERROR: 'length' debe ser un entero no negativo"
-    if length > 4096:
-        return "ERROR: 'length' no puede superar 4096 bytes"
+    if length > 1024:
+        return "ERROR: 'length' no puede superar 1024 bytes"
     if not path.exists():
         return f"ERROR: el archivo no existe: {path}"
     if not path.is_file():
@@ -3363,7 +3363,7 @@ class ToolsRegistry:
                     "de byte desde 0 (entero decimal, no caracteres ni hexadecimal); length "
                     "también cuenta bytes. Si hay más datos, el resultado indica el siguiente "
                     "offset en bytes. Argumentos: path, offset opcional (0), length opcional "
-                    "(50000 bytes por defecto y máximo)."
+                    "(8192 bytes por defecto y máximo)."
                 ),
                 risk=RiskLevel.SAFE,
                 parameters={
@@ -3384,7 +3384,7 @@ class ToolsRegistry:
                         "length": {
                             "type": "integer",
                             "minimum": 0,
-                            "maximum": 50000,
+                            "maximum": 8192,
                             "description": "Cantidad máxima de bytes a leer.",
                         },
                     },
@@ -3434,7 +3434,7 @@ class ToolsRegistry:
                     "y los muestra en hexadecimal y ASCII. Las direcciones de cada fila "
                     "se imprimen en hexadecimal; no las copies como si fueran offsets decimales. "
                     "Si quedan bytes, el resultado indica el siguiente offset decimal. "
-                    "Argumentos: path, offset (0 por defecto), length (256 bytes por defecto; máximo 4096)."
+                    "Argumentos: path, offset (0 por defecto), length (256 bytes por defecto; máximo 1024)."
                 ),
                 risk=RiskLevel.SAFE,
                 parameters={
@@ -3455,7 +3455,7 @@ class ToolsRegistry:
                         "length": {
                             "type": "integer",
                             "minimum": 0,
-                            "maximum": 4096,
+                            "maximum": 1024,
                             "description": "Cantidad máxima de bytes a leer.",
                         },
                     },
