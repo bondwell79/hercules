@@ -625,6 +625,30 @@ class ToolTests(unittest.TestCase):
         self.assertIn("sample.txt:2: beta alpha", result)
         self.assertIn("obligatorio", hercules.tool_search_in_files({"query": ""}))
 
+    def test_search_in_files_truncates_returned_lines_to_512_characters(self) -> None:
+        long_line = "needle" + ("x" * 600)
+        (self.workspace / "long.txt").write_text(long_line, encoding="utf-8")
+
+        result = hercules.tool_search_in_files(
+            {"query": "needle", "path": str(self.workspace), "file_pattern": "long.txt"}
+        )
+
+        self.assertLessEqual(len(result.splitlines()[0]), 512)
+        self.assertTrue(result.startswith("long.txt:1: needle"))
+
+    def test_search_in_files_centers_truncated_lines_on_match(self) -> None:
+        long_line = ("a" * 3000) + "needle" + ("z" * 1000)
+        (self.workspace / "long.txt").write_text(long_line, encoding="utf-8")
+
+        result = hercules.tool_search_in_files(
+            {"query": "needle", "path": str(self.workspace), "file_pattern": "long.txt"}
+        )
+
+        self.assertLessEqual(len(result), 512)
+        self.assertIn("needle", result)
+        self.assertRegex(result, r"a{10}needlez{10}")
+        self.assertIn("...", result)
+
     def test_file_search_truncation_marker_requires_more_than_200_matches(self) -> None:
         for index in range(200):
             (self.workspace / f"match_{index:03}.txt").touch()
@@ -637,21 +661,22 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(len(more_than_200.splitlines()), 201)
         self.assertIn("truncado, más de 200", more_than_200)
 
+    def test_search_in_files_truncation_marker_requires_more_than_64_matches(self) -> None:
         matches_file = self.workspace / "matches.txt"
-        matches_file.write_text("needle\n" * 200, encoding="utf-8")
-        exactly_200 = hercules.tool_search_in_files(
+        matches_file.write_text("needle\n" * 64, encoding="utf-8")
+        exactly_64 = hercules.tool_search_in_files(
             {"query": "needle", "path": str(self.workspace), "file_pattern": "matches.txt"}
         )
-        self.assertEqual(len(exactly_200.splitlines()), 200)
-        self.assertNotIn("truncado", exactly_200)
+        self.assertEqual(len(exactly_64.splitlines()), 64)
+        self.assertNotIn("truncado", exactly_64)
 
         with matches_file.open("a", encoding="utf-8", newline="") as file:
             file.write("needle\n")
-        more_than_200 = hercules.tool_search_in_files(
+        more_than_64 = hercules.tool_search_in_files(
             {"query": "needle", "path": str(self.workspace), "file_pattern": "matches.txt"}
         )
-        self.assertEqual(len(more_than_200.splitlines()), 201)
-        self.assertIn("truncado, más de 200", more_than_200)
+        self.assertEqual(len(more_than_64.splitlines()), 65)
+        self.assertIn("truncado, más de 64", more_than_64)
 
     def test_execute_command(self) -> None:
         proc = Mock(returncode=0)

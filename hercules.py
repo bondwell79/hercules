@@ -2986,10 +2986,27 @@ def tool_search_in_files(args: Dict[str, Any]) -> str:
             for line_number, line in enumerate(lines, start=1):
                 if query in line:
                     relative = resolved.relative_to(WORKSPACE_DIR)
-                    matches.append(f"{relative}:{line_number}: {line}")
-                    if len(matches) > 200:
+                    prefix = f"{relative}:{line_number}: "
+                    content_limit = max(0, 512 - len(prefix))
+                    if len(line) > content_limit:
+                        window_limit = content_limit
+                        if len(query) <= content_limit - 6:
+                            window_limit -= 6
+                        context_size = max(0, window_limit - len(query))
+                        start = max(0, line.find(query) - context_size // 2)
+                        end = min(len(line), start + window_limit)
+                        start = max(0, end - window_limit)
+                        snippet = line[start:end]
+                        if start > 0 and len(snippet) + 3 <= content_limit:
+                            snippet = "..." + snippet
+                        if end < len(line) and len(snippet) + 3 <= content_limit:
+                            snippet += "..."
+                    else:
+                        snippet = line
+                    matches.append((prefix + snippet)[:512])
+                    if len(matches) > 64:
                         matches.pop()
-                        matches.append("... [truncado, más de 200 coincidencias]")
+                        matches.append("... [truncado, más de 64 coincidencias]")
                         return "\n".join(matches)
     except Exception as e:  # noqa: BLE001
         return f"ERROR al buscar: {e}"
@@ -3722,8 +3739,10 @@ class ToolsRegistry:
                 description=(
                     "Busca una cadena literal en el contenido de archivos dentro del workspace. "
                     "Lee como UTF-8 reemplazando bytes inválidos por U+FFFD, normaliza saltos "
-                    "a LF y devuelve números de línea empezando en 1. Puede devolver 200 "
-                    "coincidencias como máximo e indica si hay más. "
+                    "a LF y devuelve números de línea empezando en 1. Limita cada línea "
+                    "devuelta a 512 caracteres y, si la recorta, centra el fragmento en "
+                    "la coincidencia. Devuelve 64 coincidencias como máximo; "
+                    "indica si hay más. "
                     "Argumentos: query, path (opcional), file_pattern (opcional, por defecto '*')."
                 ),
                 risk=RiskLevel.SAFE,
