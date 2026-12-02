@@ -1238,6 +1238,80 @@ def test_agent_run_with_exceptions(tmp_dir: str, workspace: str) -> None:
             "agent: el mensaje de reconducción explica que la respuesta llegó incompleta",
         )
 
+    # Una respuesta completamente vacía con finish_reason=stop no debe cerrar
+    # una tarea, incluso después de que el modelo ya haya usado herramientas.
+    db = make_test_db(tmp_dir)
+    ui_queue = queue.Queue()
+    llm = MockLLM(
+        [
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_read_after_empty",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": json.dumps({"path": "existente.txt"}),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [],
+                        },
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Leí el archivo y completé la tarea.",
+                            "tool_calls": [],
+                        },
+                    }
+                ]
+            },
+        ]
+    )
+    agent = ga.Agent(db, llm, tools, permissions, ui_queue)
+    task = db.create_task("Test empty stopped response", "lee el archivo")
+    agent.run(task)
+    final = db.get_task(task.id)
+    assert_eq(
+        final.status,
+        ga.TaskStatus.COMPLETED,
+        "agent: stop vacío después de usar tools se reconduce",
+    )
+    assert_eq(
+        final.final_answer,
+        "Leí el archivo y completé la tarea.",
+        "agent: la respuesta vacía no se guarda como final",
+    )
+    empty_response_guidance = llm.calls[2]["messages"][-1]["content"]
+    assert_true(
+        "no has terminado el trabajo" in empty_response_guidance
+        and "Continúa ahora" in empty_response_guidance,
+        "agent: se indica al modelo que continúe el trabajo pendiente",
+    )
+
     # Una respuesta bloqueada recibe una orientación segura, sin invitar a evadir el filtro.
     db = make_test_db(tmp_dir)
     ui_queue = queue.Queue()
