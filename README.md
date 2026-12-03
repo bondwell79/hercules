@@ -250,6 +250,8 @@ El ejecutable queda en `hercules.dist/hercules.exe`.
 
 MIT — ver [LICENSE](LICENSE).
 
-## 👤 Autor
+## 👤 Autores
 
 **Rubén Pastor** — `bondwell_@hotmail.com`
+
+**Leo Rodriguez** — `x@x.com`
