@@ -234,6 +234,25 @@ class _Base(unittest.TestCase):
         return ga.Agent(self.db, llm, ga.ToolsRegistry(), self.permissions, self.ui_queue)
 
 
+class EndpointWarningTests(_Base):
+    def test_agent_marks_task_failed_and_notifies_gui(self) -> None:
+        from unittest.mock import Mock
+
+        llm = Mock()
+        llm.chat.side_effect = ga.LLMEndpointUnavailable(
+            "No se pudo conectar con la API. Comprueba Configuración."
+        )
+        task = self.db.create_task("probar conexión", "hola")
+        self.make_agent(llm).run(task)
+
+        self.assertEqual(self.db.get_task(task.id).status, ga.TaskStatus.FAILED)
+        events = list(self.ui_queue.queue)
+        warnings = [e for e in events if e["type"] == "llm_endpoint_unavailable"]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0]["task_id"], task.id)
+        self.assertIn("Configuración", warnings[0]["message"])
+
+
 class CompactionTests(_Base):
     def _messages(self) -> list:
         return [
@@ -724,6 +743,41 @@ class LogTests(unittest.TestCase):
 
 
 class HttpErrorMappingTests(unittest.TestCase):
+    def test_unreachable_endpoint_reports_configuration_and_fails_fast(self) -> None:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        llm = ga.LLMConnector(
+            mode="http", base_url=f"http://127.0.0.1:{port}/v1",
+            timeout=60, retries=1,
+        )
+        started = time.monotonic()
+        with self.assertRaises(ga.LLMEndpointUnavailable) as ctx:
+            llm.chat([{"role": "user", "content": "x"}])
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIn(str(port), str(ctx.exception))
+        self.assertIn("Configuración", str(ctx.exception))
+
+    def test_http_404_suggests_checking_api_route(self) -> None:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                self.send_error(404)
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        llm = ga.LLMConnector(
+            mode="http", base_url=f"http://127.0.0.1:{server.server_address[1]}/v1",
+        )
+        with self.assertRaises(ga.LLMEndpointUnavailable) as ctx:
+            llm.chat([{"role": "user", "content": "x"}])
+        self.assertIn("HTTP 404", str(ctx.exception))
+        self.assertIn("modelo", str(ctx.exception))
+
     def test_http_context_overflow_error_is_classified(self) -> None:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802
@@ -804,6 +858,22 @@ class GuiResponsivenessTests(unittest.TestCase):
 
     def _history_text(self) -> str:
         return self.window.history_view.toPlainText()
+
+    def test_unreachable_endpoint_shows_one_warning_in_the_gui(self) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        event = {
+            "type": "llm_endpoint_unavailable",
+            "task_id": 1,
+            "message": "No se pudo conectar con la API. Comprueba Configuración.",
+        }
+        with patch.object(QMessageBox, "warning") as warning:
+            self.window._handle_event(event)
+            self.window._handle_event(event)
+        warning.assert_called_once_with(
+            self.window, "Servidor LLM no disponible", event["message"]
+        )
+        self.assertIn("API configurada", self.window.statusBar().currentMessage())
 
     def test_history_updates_are_appended_not_redrawn(self) -> None:
         task = self.db.create_task("t", "p")

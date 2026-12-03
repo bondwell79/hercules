@@ -145,6 +145,11 @@ En OS Windows se recomienda usar el script específico de arranque:
 Usar el script `run.bat`, que activa el entorno virtual y lanza `hercules.py`.
 
 El fichero `config.ini` ya viene incluido con valores por defecto; edítalo para ajustar la ruta del modelo GGUF, el modo del LLM (`local` / `http`) y otros parámetros. En el menú de configuración puedes cambiar el tema, la pantalla completa y la tipografía, y comprobarlos en la vista previa de Interfaz.
+En modo HTTP, si la URL de la API no es accesible, la conexión se interrumpe,
+el servidor no responde o la ruta devuelve HTTP 404, la tarea se marca como
+fallida y la interfaz muestra un aviso con la URL y qué revisar en Configuración.
+El aviso sirve para routers locales y para proveedores remotos; no presupone
+un servidor concreto.
 
 El fichero `tools.ini` permite definir herramientas globales en `[global]` y perfiles adicionales, por ejemplo `[creador_web]`. Cada sección acepta valores `true` / `false`; un perfil solo necesita incluir las herramientas que sobrescribe y hereda las demás de `[global]`. La pestaña **Herramientas** permite ajustar los valores globales. El perfil para cada tarea se elige en el desplegable bajo el prompt. Las herramientas desactivadas no se anuncian al modelo y cualquier intento de ejecución se deniega. Los cambios de configuración se aplican al reiniciar Hercules.
 
@@ -192,6 +197,45 @@ Suites individuales:
 | `test_computer_tools.py` | herramientas de captura de pantalla y control del ratón y teclado |
 | `test_produccion.py` | cancelación, contexto, configuración, SQLite y robustez de arranque |
 | `test_parallel_tasks.py` | tareas paralelas, límites, espera y cancelación |
+
+## 🍎 Compilar aplicación para macOS Apple Silicon
+
+En un Mac ARM64 con Xcode Command Line Tools y Python 3.11 o superior:
+
+```bash
+bash build-macos-arm64.sh
+open build/Hercules-2.3-arm64.dmg
+```
+
+Si `python3` apunta al Python 3.9 de macOS, indica explícitamente uno más
+reciente, por ejemplo `PYTHON=/opt/homebrew/bin/python3 bash build-macos-arm64.sh`.
+El script rechaza entornos `.venv` creados con Python anterior a 3.11.
+
+El resultado es `build/Hercules-2.3-arm64.dmg`: al abrirlo aparece una ventana
+de instalación con la indicación «Mueve el archivo a Aplicaciones para instalar».
+Arrastra **Hercules.app** al acceso directo **Applications** que aparece al lado.
+El `.dmg` contiene la app y ese enlace, no un instalador anidado. La app
+también queda en `build/hercules.app` (arquitectura ARM64). El script crea
+`.venv` e instala Nuitka, PySide6, WebEngine, Pillow y OpenCV. No incluye un modelo GGUF ni
+`llama-cpp-python`: el modo HTTP predeterminado funciona con un servidor LLM
+configurado; el modo local necesita instalar `llama-cpp-python` en el entorno
+de compilación antes de construir la app y proporcionar un modelo por separado.
+Para regenerar solo el DMG a partir de la app ya compilada, ejecuta
+`bash package-macos-dmg.sh`.
+
+El workflow `.github/workflows/macos-arm64.yml` compila y verifica el DMG en
+GitHub Actions (`macos-15`, Apple Silicon). En cada pull request y ejecución
+manual publica un artefacto descargable; al publicar una release adjunta el
+DMG a esa release. Para añadirlo a una release ya existente tras incorporar
+el workflow, ejecútalo manualmente con `release_tag` igual a su etiqueta.
+No sustituye assets existentes, ni firma o notariza la aplicación.
+
+La app guarda `config.ini`, `tools.ini`, `subtareas.ini`, la base de datos,
+`workspace` y los registros en `~/Library/Application Support/Hercules/`.
+Los tres archivos `.ini` se copian solo en el primer arranque, por lo que una
+actualización de la app no sobrescribe cambios del usuario. La app generada
+localmente no está firmada ni notarizada; Gatekeeper puede bloquear su
+distribución a otros Macs hasta que se firme y notarice.
 
 ## 🏗️ Compilar ejecutable en Windows
 

@@ -39,6 +39,7 @@ import signal
 import socket
 import sqlite3
 import subprocess
+import shutil
 import sys
 import threading
 import time
@@ -66,10 +67,23 @@ import computer_tools
 # CONFIGURACIÓN (config.ini + variables de entorno)
 # ============================================================================
 
-# Directorio de la aplicación. Las rutas relativas de configuración se
-# resuelven contra él (no contra el directorio de trabajo), de modo que
-# lanzar Hercules desde un acceso directo no cree otra BD ni otro workspace.
-SCRIPT_DIR = Path(__file__).parent.resolve()
+# En la app de macOS el bundle puede ser de solo lectura (y su contenido se
+# reemplaza al actualizar). Guardar los datos editables en Application Support.
+_BUNDLE_DIR = Path(__file__).parent.resolve()
+if sys.platform == "darwin" and "__compiled__" in globals():
+    SCRIPT_DIR = Path.home() / "Library" / "Application Support" / "Hercules"
+    SCRIPT_DIR.mkdir(parents=True, exist_ok=True)
+    for _default_file in ("config.ini", "tools.ini", "subtareas.ini"):
+        _source = _BUNDLE_DIR / _default_file
+        _target = SCRIPT_DIR / _default_file
+        if _source.is_file() and not _target.exists():
+            try:
+                with _source.open("rb") as _src, _target.open("xb") as _dst:
+                    shutil.copyfileobj(_src, _dst)
+            except FileExistsError:
+                pass
+else:
+    SCRIPT_DIR = _BUNDLE_DIR
 
 
 def _app_path(value: str) -> str:
@@ -1363,6 +1377,14 @@ class _LLMRetryableError(LLMError):
     """Fallo de timeout o conexión HTTP que permite reintentar la solicitud."""
 
 
+class LLMEndpointUnavailable(_LLMRetryableError):
+    """No se puede contactar con la API configurada o no responde."""
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
 class _HttpAbortHandle:
     """Permite abortar desde otro hilo una petición HTTP bloqueada en red."""
 
@@ -1985,7 +2007,9 @@ class LLMConnector:
                         opener, req, url, effective_timeout, handle
                     )
                 except _LLMRetryableError as exc:
-                    if attempt >= self.retries:
+                    if attempt >= self.retries or (
+                        isinstance(exc, LLMEndpointUnavailable) and not exc.retryable
+                    ):
                         raise
                     _LOGGER.warning(
                         "Fallo HTTP del LLM; reintento %d/%d para %s: %s",
@@ -2042,6 +2066,12 @@ class LLMConnector:
             _log_llm_exchange("ENTRADA ERROR", url, detail)
             if _looks_like_context_overflow(detail):
                 raise LLMContextOverflow(f"HTTP {e.code} desde {url}: {detail}") from e
+            if e.code == 404:
+                raise LLMEndpointUnavailable(
+                    f"La API configurada devolvió HTTP 404 en {url}. "
+                    "Comprueba la URL base, la ruta de la API y el modelo en Configuración.",
+                    retryable=False,
+                ) from e
             raise LLMError(f"HTTP {e.code} desde {url}: {detail}") from e
         except TimeoutError as e:
             # Timeout de lectura (el servidor aceptó la conexión pero no
@@ -2049,18 +2079,24 @@ class LLMConnector:
             if handle.aborted.is_set():
                 raise LLMCancelled("Petición al LLM cancelada por el usuario") from e
             _log_llm_exchange("ENTRADA ERROR", url, f"{type(e).__name__}: {e}")
-            raise _LLMRetryableError(
-                f"Timeout ({effective_timeout:g}s) esperando respuesta de {url}"
+            raise LLMEndpointUnavailable(
+                f"Timeout ({effective_timeout:g}s) esperando respuesta de {url}. "
+                "Comprueba que el servidor o router de la API está activo y accesible."
             ) from e
         except urllib.error.URLError as e:
             if handle.aborted.is_set():
                 raise LLMCancelled("Petición al LLM cancelada por el usuario") from e
             _log_llm_exchange("ENTRADA ERROR", url, f"{type(e).__name__}: {e.reason}")
             if isinstance(e.reason, TimeoutError):
-                raise _LLMRetryableError(
-                    f"Timeout ({effective_timeout:g}s) esperando respuesta de {url}"
+                raise LLMEndpointUnavailable(
+                    f"Timeout ({effective_timeout:g}s) esperando respuesta de {url}. "
+                    "Comprueba que el servidor o router de la API está activo y accesible."
                 ) from e
-            raise _LLMRetryableError(f"No se pudo conectar con {url}: {e.reason}") from e
+            raise LLMEndpointUnavailable(
+                f"No se pudo conectar con la API en {url}: {e.reason}. "
+                "Comprueba la URL base en Configuración y que el servidor o router "
+                "de la API está activo y accesible."
+            ) from e
         except ValueError as e:
             # JSONDecodeError y UnicodeDecodeError son subclases de ValueError.
             if handle.aborted.is_set():
@@ -2071,7 +2107,10 @@ class LLMConnector:
             if handle.aborted.is_set():
                 raise LLMCancelled("Petición al LLM cancelada por el usuario") from e
             _log_llm_exchange("ENTRADA ERROR", url, f"{type(e).__name__}: {e}")
-            raise _LLMRetryableError(f"Conexión interrumpida con {url}: {e}") from e
+            raise LLMEndpointUnavailable(
+                f"Conexión interrumpida con la API en {url}: {e}. "
+                "Comprueba que el servidor o router de la API está activo y accesible."
+            ) from e
 
     # --- Dispatcher ---
 
@@ -5284,6 +5323,13 @@ class Agent:
                         ),
                     )
                     self._set_status(task_id, TaskStatus.FAILED)
+                    return
+                except LLMEndpointUnavailable as e:
+                    self._log(task_id, EventType.ERROR, f"Error LLM: {e}")
+                    self._set_status(task_id, TaskStatus.FAILED)
+                    self.ui_queue.put(
+                        {"type": "llm_endpoint_unavailable", "task_id": task_id, "message": str(e)}
+                    )
                     return
                 except LLMError as e:
                     self._log(task_id, EventType.ERROR, f"Error LLM: {e}")

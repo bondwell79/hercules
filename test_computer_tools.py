@@ -697,17 +697,28 @@ class ToolTests(unittest.TestCase):
 
         server = socket.socket()
         server.bind(("127.0.0.1", 0))
-        server.listen(1)
+        server.listen(2)
         self.addCleanup(server.close)
         connections = []
-        threading.Thread(
-            target=lambda: connections.append(server.accept()), daemon=True
-        ).start()
+        self.addCleanup(lambda: [connection.close() for connection in connections])
         llm = hercules.LLMConnector(
             mode="http",
             base_url=f"http://127.0.0.1:{server.getsockname()[1]}/v1",
             timeout=1,
+            retries=1,
         )
+
+        def accept_requests() -> None:
+            for _ in range(llm.retries + 1):
+                try:
+                    connection, _ = server.accept()
+                except OSError:
+                    return
+                connections.append(connection)
+
+        threading.Thread(
+            target=accept_requests, daemon=True
+        ).start()
         with self.assertRaises(hercules.LLMError) as ctx:
             llm.chat([{"role": "user", "content": "x"}])
         self.assertIn("Timeout", str(ctx.exception))
