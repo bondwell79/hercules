@@ -171,6 +171,30 @@ class ToolTests(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertIn("creador_web", result.output)
 
+    def test_tool_profile_prompts_are_loaded_separately_from_boolean_overrides(self) -> None:
+        tools_config = self.workspace / "tools.ini"
+        tools_config.write_text(
+            "[global]\n"
+            "read_file = true\n"
+            "system_prompt = Instrucción común\n\n"
+            "[creador web javascript]\n"
+            "read_file = false\n"
+            "system_prompt = Debes realizar la tarea creando una aplicación web en javascript\n",
+            encoding="utf-8",
+        )
+
+        registry = hercules.ToolsRegistry(str(tools_config))
+
+        self.assertEqual(
+            registry.additional_system_prompt("creador web javascript"),
+            "Instrucción común\n\n"
+            "Debes realizar la tarea creando una aplicación web en javascript",
+        )
+        self.assertEqual(
+            registry.additional_system_prompt("global"), "Instrucción común"
+        )
+        self.assertEqual(registry.profiles(), ["global", "creador web javascript"])
+
     def test_desktop_tools_warn_against_integrated_browser_usage(self) -> None:
         default_prompt = hercules.Config.DEFAULTS["Agent"]["system_prompt"]
         self.assertIn("navegador integrado", default_prompt)

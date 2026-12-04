@@ -3307,16 +3307,17 @@ class ToolsRegistry:
             self.global_section,
             self._global_enabled,
             self._profile_overrides,
+            self._profile_prompts,
         ) = self._load_tool_profiles(config_path)
         self._register_defaults()
 
     @staticmethod
     def _load_tool_profiles(
         config_path: str,
-    ) -> Tuple[str, Dict[str, bool], Dict[str, Dict[str, bool]]]:
+    ) -> Tuple[str, Dict[str, bool], Dict[str, Dict[str, bool]], Dict[str, str]]:
         path = Path(config_path)
         if not path.exists():
-            return "global", {}, {}
+            return "global", {}, {}, {}
         parser = configparser.ConfigParser(interpolation=None)
         try:
             with path.open(encoding="utf-8") as config_file:
@@ -3332,6 +3333,8 @@ class ToolsRegistry:
         def read_section(section: str) -> Dict[str, bool]:
             values: Dict[str, bool] = {}
             for name, value in parser.items(section):
+                if name == "system_prompt":
+                    continue
                 try:
                     values[name] = parser.getboolean(section, name)
                 except ValueError as exc:
@@ -3347,7 +3350,11 @@ class ToolsRegistry:
             for section in parser.sections()
             if section != global_section
         }
-        return global_section, global_enabled, profile_overrides
+        profile_prompts = {
+            section: parser.get(section, "system_prompt", raw=True, fallback="")
+            for section in parser.sections()
+        }
+        return global_section, global_enabled, profile_overrides, profile_prompts
 
     def _register_defaults(self) -> None:
         self.register(
@@ -3951,6 +3958,15 @@ class ToolsRegistry:
     def profiles(self) -> List[str]:
         """Perfiles disponibles; el global se incluye siempre al principio."""
         return ["global", *self._profile_overrides]
+
+    def additional_system_prompt(self, profile: str = "global") -> str:
+        """Devuelve las instrucciones extra globales y las del perfil activo."""
+        prompts = [self._profile_prompts.get(self.global_section, "").strip()]
+        if profile != "global":
+            if profile not in self._profile_overrides:
+                raise ValueError(f"Perfil de herramientas desconocido: {profile}")
+            prompts.append(self._profile_prompts.get(profile, "").strip())
+        return "\n\n".join(prompt for prompt in prompts if prompt)
 
     def is_enabled(self, name: str, profile: str = "global") -> bool:
         if name not in self._tools:
@@ -5218,8 +5234,14 @@ class Agent:
             f"Tarea creada. Prompt: {task.prompt}",
         )
 
+        extra_system_prompt = getattr(
+            self.tools, "additional_system_prompt", lambda _profile: ""
+        )(task.tool_profile)
+        system_prompt = "\n\n".join(
+            part for part in (SYSTEM_PROMPT, extra_system_prompt) if part
+        )
         messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": task.prompt},
         ]
 

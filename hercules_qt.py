@@ -56,6 +56,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -1109,52 +1110,203 @@ class SettingsDialog(QDialog):
         tab = QWidget(self.tabs)
         layout = QVBoxLayout(tab)
         help_label = QLabel(
-            "Activa en [global] las herramientas disponibles por defecto. Los "
-            "perfiles definidos en tools.ini pueden sobrescribir solo las "
-            "herramientas que indiquen; las demás heredan estos valores.",
+            "Configura las herramientas y las instrucciones adicionales del "
+            "prompt del sistema para la configuración global o un perfil. En "
+            "los perfiles, las casillas en estado «Heredar» usan el valor global.",
             tab,
         )
         help_label.setWordWrap(True)
         layout.addWidget(help_label)
 
+        parser = configparser.ConfigParser(interpolation=None)
+        if self.tools_config_path.exists():
+            with self.tools_config_path.open(encoding="utf-8") as config_file:
+                parser.read_file(config_file)
+        if parser.has_section("global"):
+            self._tools_global_section = "global"
+        elif parser.has_section("tools"):
+            self._tools_global_section = "tools"
+        elif not parser.has_section(self._tools_global_section):
+            parser.add_section(self._tools_global_section)
+
+        self._tool_section_values: Dict[str, Dict[str, bool]] = {
+            "global": {},
+            **{
+                section: {
+                    key: parser.getboolean(section, key)
+                    for key, _value in parser.items(section)
+                    if key != "system_prompt"
+                }
+                for section in parser.sections()
+                if section != self._tools_global_section
+            },
+        }
+        self._tool_prompts: Dict[str, str] = {
+            "global": parser.get(
+                self._tools_global_section, "system_prompt", raw=True, fallback=""
+            ),
+            **{
+                section: parser.get(section, "system_prompt", raw=True, fallback="")
+                for section in parser.sections()
+                if section != self._tools_global_section
+            },
+        }
+        self._initial_tool_prompts = dict(self._tool_prompts)
+
+        profile_row = QHBoxLayout()
+        profile_row.addWidget(QLabel("Configuración:", tab))
+        self.tools_profile_combo = QComboBox(tab)
+        self.tools_profile_combo.addItems(self._tool_section_values)
+        profile_row.addWidget(self.tools_profile_combo, 1)
+        self.add_tool_profile_button = QPushButton("Crear perfil", tab)
+        self.add_tool_profile_button.clicked.connect(self._add_tool_profile)
+        profile_row.addWidget(self.add_tool_profile_button)
+        layout.addLayout(profile_row)
+
+        self.tool_system_prompt_edit = QPlainTextEdit(tab)
+        self.tool_system_prompt_edit.setPlaceholderText(
+            "Instrucciones adicionales para el prompt del sistema"
+        )
+        self.tool_system_prompt_edit.setMaximumHeight(110)
+        layout.addWidget(
+            QLabel("Instrucciones adicionales del prompt del sistema:", tab)
+        )
+        layout.addWidget(self.tool_system_prompt_edit)
+
         tool_list = QWidget(tab)
-        tool_layout = QVBoxLayout(tool_list)
-        tool_layout.setContentsMargins(0, 0, 0, 0)
+        self._tool_layout = QVBoxLayout(tool_list)
+        self._tool_layout.setContentsMargins(0, 0, 0, 0)
         if self.tools_registry is not None:
             registered_tools = self.tools_registry.all_registered()
             for tool in registered_tools:
                 checkbox = QCheckBox(tool.name, tool_list)
                 checkbox.setToolTip(tool.description)
-                checkbox.setChecked(self.tools_registry.is_enabled(tool.name))
+                checkbox.setTristate(True)
                 self._tool_fields[tool.name] = checkbox
-                tool_layout.addWidget(checkbox)
+                self._tool_layout.addWidget(checkbox)
         else:
-            parser = configparser.ConfigParser(interpolation=None)
-            if self.tools_config_path.exists():
-                with self.tools_config_path.open(encoding="utf-8") as config_file:
-                    parser.read_file(config_file)
-            if parser.has_section("global"):
-                self._tools_global_section = "global"
-            elif parser.has_section("tools"):
-                self._tools_global_section = "tools"
-            if parser.has_section(self._tools_global_section):
-                section = self._tools_global_section
-                for name, value in parser.items(section):
-                    checkbox = QCheckBox(name, tool_list)
-                    checkbox.setChecked(parser.getboolean(section, name))
-                    self._tool_fields[name] = checkbox
-                    tool_layout.addWidget(checkbox)
-        self._initial_tools = {
-            name: checkbox.isChecked()
-            for name, checkbox in self._tool_fields.items()
+            names = list(self._tool_section_values.get("global", {}))
+            for values in self._tool_section_values.values():
+                names.extend(name for name in values if name not in names)
+            for name in names:
+                checkbox = QCheckBox(name, tool_list)
+                checkbox.setTristate(True)
+                self._tool_fields[name] = checkbox
+                self._tool_layout.addWidget(checkbox)
+        for name in self._tool_fields:
+            self._tool_section_values["global"].setdefault(name, True)
+        self._initial_tool_section_values = {
+            profile: dict(values)
+            for profile, values in self._tool_section_values.items()
         }
-        tool_layout.addStretch(1)
+        self._tool_layout.addStretch(1)
 
         scroll = QScrollArea(tab)
         scroll.setWidgetResizable(True)
         scroll.setWidget(tool_list)
         layout.addWidget(scroll, 1)
+        self._displayed_tool_profile = self.tools_profile_combo.currentText()
+        self.tools_profile_combo.currentTextChanged.connect(
+            self._change_tool_profile
+        )
+        self._show_tool_profile(self.tools_profile_combo.currentText())
         self.tabs.addTab(tab, self.TOOLS_TAB_TITLE)
+
+    def _change_tool_profile(self, profile: str) -> None:
+        if profile != self._displayed_tool_profile:
+            self._capture_tool_profile(self._displayed_tool_profile)
+            self._displayed_tool_profile = profile
+        self._show_tool_profile(profile)
+
+    def _show_tool_profile(self, profile: str) -> None:
+        values = self._tool_section_values.get(profile, {})
+        is_global = profile == "global"
+        for name, checkbox in self._tool_fields.items():
+            if is_global:
+                checkbox.setTristate(False)
+                checkbox.setChecked(values.get(name, False))
+                checkbox.setText(name)
+            elif name not in values:
+                checkbox.setTristate(True)
+                checkbox.setCheckState(Qt.CheckState.PartiallyChecked)
+                checkbox.setText(f"{name} (heredar)")
+            else:
+                checkbox.setTristate(True)
+                checkbox.setCheckState(
+                    Qt.CheckState.Checked if values[name] else Qt.CheckState.Unchecked
+                )
+                checkbox.setText(name)
+        self.tool_system_prompt_edit.setPlainText(self._tool_prompts.get(profile, ""))
+
+    def _capture_tool_profile(self, profile: Optional[str] = None) -> None:
+        if profile is None:
+            profile = self.tools_profile_combo.currentText()
+        is_global = profile == "global"
+        values = self._tool_section_values.setdefault(profile, {})
+        for name, checkbox in self._tool_fields.items():
+            state = checkbox.checkState()
+            if not is_global and state == Qt.CheckState.PartiallyChecked:
+                values.pop(name, None)
+            else:
+                values[name] = state == Qt.CheckState.Checked
+        self._tool_prompts[profile] = self.tool_system_prompt_edit.toPlainText()
+
+    def _add_tool_profile(self) -> None:
+        profile, accepted = QInputDialog.getText(
+            self, "Crear perfil", "Nombre del nuevo perfil:"
+        )
+        profile = profile.strip()
+        if not accepted:
+            return
+        if (
+            not profile
+            or any(char in profile for char in "[]\r\n")
+            or profile.lower() in {name.lower() for name in self._tool_section_values}
+            or profile.lower() == "tools"
+        ):
+            QMessageBox.warning(
+                self,
+                "Nombre no válido",
+                "El nombre debe ser único y no puede contener corchetes ni saltos de línea.",
+            )
+            return
+        self._capture_tool_profile()
+        self._tool_section_values[profile] = {}
+        self._tool_prompts[profile] = ""
+        self.tools_profile_combo.addItem(profile)
+        self.tools_profile_combo.setCurrentText(profile)
+
+    def _remove_tools_config_option(self, section: str, key: str) -> None:
+        if not self.tools_config_path.exists():
+            return
+        lines = self.tools_config_path.read_text(encoding="utf-8").splitlines(
+            keepends=True
+        )
+        output = []
+        current_section = None
+        removing_value = False
+        for line in lines:
+            body = line.rstrip("\r\n")
+            section_match = self.core.re.match(r"^\s*\[([^]]+)\]", body)
+            if section_match:
+                current_section = section_match.group(1).strip()
+                removing_value = False
+            if current_section == section:
+                stripped = body.strip()
+                if removing_value:
+                    if not stripped or (
+                        body[:1].isspace() and stripped[0] not in ";#"
+                    ):
+                        if not stripped:
+                            output.append(line)
+                        continue
+                    removing_value = False
+                key_match = self.core.re.match(r"^([^:=\s]+)\s*[:=]", stripped)
+                if key_match and key_match.group(1).lower() == key.lower():
+                    removing_value = True
+                    continue
+            output.append(line)
+        self.tools_config_path.write_text("".join(output), encoding="utf-8")
 
     def _add_setting(
         self,
@@ -1357,35 +1509,46 @@ class SettingsDialog(QDialog):
                 )
                 return
 
-        tools_updates = {
-            name: str(checkbox.isChecked()).lower()
-            for name, checkbox in self._tool_fields.items()
-            if checkbox.isChecked() != self._initial_tools[name]
-        }
+        self._capture_tool_profile()
+        tools_updates: Dict[str, Dict[str, str]] = {}
+        tool_options_to_remove = []
+        new_profiles = set(self._tool_section_values) - set(
+            self._initial_tool_section_values
+        )
+        for profile, values in self._tool_section_values.items():
+            section = self._tools_global_section if profile == "global" else profile
+            previous = self._initial_tool_section_values.get(profile, {})
+            for name in set(previous) | set(values):
+                if previous.get(name) == values.get(name):
+                    continue
+                if name not in values:
+                    tool_options_to_remove.append((section, name))
+                else:
+                    tools_updates.setdefault(section, {})[name] = str(
+                        values[name]
+                    ).lower()
 
-        if not updates and not subtasks_changed and not tools_updates:
+            prompt = self._tool_prompts.get(profile, "")
+            previous_prompt = self._initial_tool_prompts.get(profile, "")
+            if prompt != previous_prompt or profile in new_profiles:
+                tools_updates.setdefault(section, {})["system_prompt"] = prompt
+
+        if (
+            not updates
+            and not subtasks_changed
+            and not tools_updates
+            and not tool_options_to_remove
+        ):
             self.accept()
             return
         try:
             if updates:
                 self.core._update_config_file(str(self.config_path), updates)
+            for section, key in tool_options_to_remove:
+                self._remove_tools_config_option(section, key)
             if tools_updates:
-                existing = (
-                    self.tools_config_path.read_text(encoding="utf-8")
-                    if self.tools_config_path.exists()
-                    else ""
-                )
-                parser = configparser.ConfigParser(interpolation=None)
-                if existing.strip():
-                    parser.read_string(existing)
-                if not parser.has_section(self._tools_global_section):
-                    if existing and not existing.endswith("\n"):
-                        existing += "\n"
-                    existing += f"\n[{self._tools_global_section}]\n"
-                    self.tools_config_path.write_text(existing, encoding="utf-8")
                 self.core._update_config_file(
-                    str(self.tools_config_path),
-                    {self._tools_global_section: tools_updates},
+                    str(self.tools_config_path), tools_updates
                 )
             if subtasks_changed:
                 self.subtasks_path.write_text(subtasks_text, encoding="utf-8")

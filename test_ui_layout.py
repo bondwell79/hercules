@@ -1035,6 +1035,15 @@ class QtDashboardLayoutTests(unittest.TestCase):
         subtasks_path = Path(self.workspace_dir.name) / "subtareas.ini"
         subtasks_path.write_text("[ANALIZAR]\\nprompt = Analiza\\n", encoding="utf-8")
         tools_config_path = Path(self.workspace_dir.name) / "tools.ini"
+        tools_config_path.write_text(
+            "[global]\n"
+            "read_file = true\n"
+            "system_prompt = Instrucción global\n\n"
+            "[creador web javascript]\n"
+            "read_file = false\n"
+            "system_prompt = Instrucción anterior del perfil\n",
+            encoding="utf-8",
+        )
         core = types.SimpleNamespace(
             CONFIG=config,
             SUBTAREAS_INI_PATH=str(subtasks_path),
@@ -1090,6 +1099,13 @@ class QtDashboardLayoutTests(unittest.TestCase):
             dialog.SUBTASKS_TAB_TITLE,
         )
         self.assertIn("read_file", dialog._tool_fields)
+        self.assertEqual(
+            [
+                dialog.tools_profile_combo.itemText(index)
+                for index in range(dialog.tools_profile_combo.count())
+            ],
+            ["global", "creador web javascript"],
+        )
         self.assertIn(
             dialog.TOOLS_TAB_TITLE,
             [dialog.tabs.tabText(index) for index in range(dialog.tabs.count())],
@@ -1143,6 +1159,21 @@ class QtDashboardLayoutTests(unittest.TestCase):
             "prompt = Ejecuta el plan\\n"
         )
         dialog._tool_fields["read_file"].setChecked(False)
+        dialog.tools_profile_combo.setCurrentText("creador web javascript")
+        self.assertEqual(
+            dialog._tool_fields["read_file"].checkState(), Qt.CheckState.Unchecked
+        )
+        dialog._tool_fields["read_file"].setCheckState(Qt.CheckState.PartiallyChecked)
+        dialog.tool_system_prompt_edit.setPlainText(
+            "Debes realizar la tarea creando una aplicación web en javascript"
+        )
+        dialog.tools_profile_combo.setCurrentText("global")
+        dialog.tool_system_prompt_edit.setPlainText("Instrucción global actualizada")
+        with patch(
+            "hercules_qt.QInputDialog.getText", return_value=("perfil nuevo", True)
+        ):
+            dialog._add_tool_profile()
+        dialog.tool_system_prompt_edit.setPlainText("Instrucción del perfil nuevo")
         with patch("hercules_qt.QMessageBox.information"):
             dialog._save()
         saved_config = hercules.Config(str(config_path))
@@ -1168,6 +1199,22 @@ class QtDashboardLayoutTests(unittest.TestCase):
         tools_parser = configparser.ConfigParser(interpolation=None)
         tools_parser.read(tools_config_path, encoding="utf-8")
         self.assertFalse(tools_parser.getboolean("global", "read_file"))
+        self.assertEqual(
+            tools_parser.get("global", "system_prompt"),
+            "Instrucción global actualizada",
+        )
+        self.assertFalse(tools_parser.has_option("creador web javascript", "read_file"))
+        self.assertEqual(
+            tools_parser.get("creador web javascript", "system_prompt"),
+            "Debes realizar la tarea creando una aplicación web en javascript",
+        )
+        self.assertEqual(
+            tools_parser.get("perfil nuevo", "system_prompt"),
+            "Instrucción del perfil nuevo",
+        )
+        self.assertFalse(tools_parser.has_option("perfil nuevo", "read_file"))
+        saved_tools = hercules.ToolsRegistry(str(tools_config_path))
+        self.assertFalse(saved_tools.is_enabled("read_file", "perfil nuevo"))
 
     def test_configuration_sections_are_not_migrated(self):
         config_path = Path(self.workspace_dir.name) / "old-config.ini"

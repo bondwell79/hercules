@@ -50,10 +50,13 @@ class FakeLLM:
     def __init__(self, handlers: Dict[str, Callable[[List[Dict[str, Any]], List[Dict[str, Any]]], Dict[str, Any]]]) -> None:
         self.handlers = handlers
         self.tools_seen: Dict[str, List[str]] = {}
+        self.system_prompts: List[str] = []
         self._lock = threading.Lock()
 
     def chat(self, messages, tools=None, tool_choice=None, cancel_event=None):
         prompt = messages[1]["content"]
+        with self._lock:
+            self.system_prompts.append(messages[0]["content"])
         for marker, handler in self.handlers.items():
             if marker in prompt:
                 with self._lock:
@@ -126,8 +129,13 @@ class ParallelTaskTests(unittest.TestCase):
     def test_agent_announces_profile_overrides_and_global_fallbacks(self) -> None:
         tools_config = Path(self.tmp.name) / "tools.ini"
         tools_config.write_text(
-            "[global]\nread_file = true\nwrite_file = false\n\n"
-            "[creador_web]\nread_file = false\n",
+            "[global]\n"
+            "read_file = true\n"
+            "write_file = false\n"
+            "system_prompt = Instrucción global\n\n"
+            "[creador_web]\n"
+            "read_file = false\n"
+            "system_prompt = Instrucción del perfil\n",
             encoding="utf-8",
         )
         llm = FakeLLM({"[PROFILE]": lambda _messages, _tools: _message("hecho")})
@@ -144,6 +152,10 @@ class ParallelTaskTests(unittest.TestCase):
         self.assertNotIn("read_file", llm.tools_seen["[PROFILE]"])
         self.assertNotIn("write_file", llm.tools_seen["[PROFILE]"])
         self.assertIn("edit_file", llm.tools_seen["[PROFILE]"])
+        self.assertEqual(
+            llm.system_prompts[0],
+            f"{ga.SYSTEM_PROMPT}\n\nInstrucción global\n\nInstrucción del perfil",
+        )
 
     @staticmethod
     def parent_script(*child_prompts: str, final: str = "listo") -> Callable[..., Dict[str, Any]]:
