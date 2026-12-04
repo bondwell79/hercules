@@ -4157,8 +4157,6 @@ SYSTEM_PROMPT = CONFIG.system_prompt
 _CHARS_PER_TOKEN = 3
 # Fracción máxima del contexto que puede ocupar un único resultado de herramienta.
 _TOOL_OUTPUT_CONTEXT_SHARE = 0.25
-# Marca que delimita el resumen añadido al prompt tras compactar el contexto.
-_COMPACTION_MARKER = "CONTEXTO COMPACTADO:"
 
 
 @dataclass
@@ -4621,7 +4619,7 @@ class Agent:
     def _precompact_multimodal_context(
         messages: List[Dict[str, Any]],
     ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
-        """Retiene el adjunto más reciente de cada tipo sin resumir el historial."""
+        """Retiene el último adjunto visual/audio de las seis últimas iteraciones."""
         tool_names: Dict[str, str] = {}
         for msg in messages:
             if msg.get("role") != "assistant":
@@ -4633,8 +4631,16 @@ class Agent:
                 if isinstance(function, dict) and isinstance(tool_call.get("id"), str):
                     tool_names[tool_call["id"]] = str(function.get("name", ""))
 
-        latest_parts: Dict[str, Tuple[int, int]] = {}
-        latest_video: Optional[Tuple[str, int, Optional[int]]] = None
+        assistant_steps = sum(msg.get("role") == "assistant" for msg in messages)
+        first_retained_step = max(1, assistant_steps - 5)
+        message_steps: List[int] = []
+        current_step = 0
+        for msg in messages:
+            if msg.get("role") == "assistant":
+                current_step += 1
+            message_steps.append(max(1, current_step))
+
+        latest_media: Optional[Tuple[str, int, int]] = None
         latest_binary: Optional[Tuple[str, int, Optional[int]]] = None
         binary_tool_results = set()
 
@@ -4661,25 +4667,23 @@ class Agent:
         for message_index, msg in enumerate(messages):
             content = msg.get("content")
             frame_group = is_video_frame_group(content)
-            if frame_group:
-                latest_video = ("group", message_index, None)
-
-            if isinstance(content, list):
+            if isinstance(content, list) and message_steps[message_index] >= first_retained_step:
                 for part_index, part in enumerate(content):
                     if not isinstance(part, dict):
                         continue
                     category = _multimodal_part_category(part)
-                    if category is None:
+                    if category not in {"image", "audio", "video"}:
                         continue
                     if category == "image" and frame_group:
-                        continue
-
-                    if category == "video":
-                        latest_video = ("part", message_index, part_index)
-                    elif category == "binary":
-                        latest_binary = ("part", message_index, part_index)
+                        latest_media = ("group", message_index, part_index)
                     else:
-                        latest_parts[category] = (message_index, part_index)
+                        latest_media = ("part", message_index, part_index)
+
+            if isinstance(content, list):
+                for part_index, part in enumerate(content):
+                    if not isinstance(part, dict) or _multimodal_part_category(part) != "binary":
+                        continue
+                    latest_binary = ("part", message_index, part_index)
 
             if msg.get("role") == "tool":
                 tool_name = tool_names.get(str(msg.get("tool_call_id", "")))
@@ -4700,16 +4704,19 @@ class Agent:
                     if not isinstance(part, dict):
                         continue
                     category = _multimodal_part_category(part)
-                    if category == "image":
-                        if frame_group:
+                    if category in {"image", "audio", "video"}:
+                        if category == "image" and frame_group:
                             category = "video"
-                            keep = latest_video == ("group", message_index, None)
+                            keep = (
+                                message_steps[message_index] >= first_retained_step
+                                and latest_media is not None
+                                and latest_media[:2] == ("group", message_index)
+                            )
                         else:
-                            keep = latest_parts.get(category) == (message_index, part_index)
-                    elif category == "audio":
-                        keep = latest_parts.get(category) == (message_index, part_index)
-                    elif category == "video":
-                        keep = latest_video == ("part", message_index, part_index)
+                            keep = (
+                                message_steps[message_index] >= first_retained_step
+                                and latest_media == ("part", message_index, part_index)
+                            )
                     elif category == "binary":
                         keep = latest_binary == ("part", message_index, part_index)
                     else:
@@ -4751,108 +4758,38 @@ class Agent:
         messages: List[Dict[str, Any]],
         reason: str = "bucle",
     ) -> List[Dict[str, Any]]:
-        """
-        Compacta el historial de mensajes.
-
-        Conserva el system prompt y el prompt original del usuario, y
-        reemplaza todos los mensajes intermedios por un resumen que incluye
-        las últimas llamadas a herramientas y sus resultados. El resumen se
-        FUSIONA en el mensaje de usuario original (y la última captura, si
-        la hay, se adjunta a ese mismo mensaje): así el historial resultante
-        es ``[system, user]`` y nunca dos mensajes ``user`` seguidos, que
-        las plantillas de chat estrictas rechazan ("roles must alternate").
-        """
+        """Trunca el historial antiguo y conserva intactas seis iteraciones."""
         if len(messages) <= 2:
             return messages
 
-        system_msg = messages[0]
-        user_msg = messages[1]
-        middle = messages[2:]
-
-        # Si el prompt ya contenía el resumen de una compactación anterior,
-        # se separa para no acumular resúmenes y conservar su progreso.
-        original_prompt, previous_summary = self._split_compaction(user_msg.get("content"))
-
-        summary_lines: List[str] = [
-            f"{_COMPACTION_MARKER} Se han eliminado los mensajes intermedios.",
-            "A continuación se resume el progreso realizado hasta ahora:",
-            "",
+        assistant_indices = [
+            index for index, msg in enumerate(messages) if msg.get("role") == "assistant"
         ]
-        if previous_summary:
-            # Solo se conserva el cuerpo (sin cabecera ni avisos repetidos) y
-            # acotado, para que el resumen no crezca con cada compactación.
-            body = "\n".join(
-                line
-                for line in previous_summary.splitlines()
-                if not line.startswith(
-                    (_COMPACTION_MARKER, "A continuación se resume", "IMPORTANTE:", "Resumen de compactaciones")
-                )
-            ).strip()
-            if body:
-                summary_lines.append("Resumen de compactaciones anteriores:")
-                summary_lines.append(body[-1_500:])
-                summary_lines.append("")
-
-        latest_image_message = next(
-            (
-                msg for msg in reversed(middle)
-                if msg.get("role") == "user"
-                and isinstance(msg.get("content"), list)
-                and any(
-                    isinstance(part, dict) and part.get("type") == "image_url"
-                    for part in msg["content"]
-                )
-            ),
-            None,
+        keep_from = assistant_indices[-6] if len(assistant_indices) > 6 else (
+            assistant_indices[0] if assistant_indices else len(messages)
         )
-
-        # Extraer las últimas interacciones (pensamientos, tools, resultados).
-        recent_thoughts: List[str] = []
-        recent_tool_calls: List[str] = []
-        recent_results: List[str] = []
-        for msg in middle:
-            role = msg.get("role", "")
-            if role == "assistant":
-                content = (msg.get("content") or "").strip()
-                if content:
-                    recent_thoughts.append(content[:200])
-                for tc in msg.get("tool_calls", []) or []:
-                    fn = tc.get("function", {}) if isinstance(tc, dict) else {}
-                    name = fn.get("name", "?")
-                    args = fn.get("arguments", "{}")
-                    if isinstance(args, str) and len(args) > 120:
-                        args = args[:120] + "..."
-                    recent_tool_calls.append(f"  - {name}({args})")
-            elif role == "tool":
-                content = (msg.get("content") or "").strip()
-                if content:
-                    recent_results.append(content[:200])
-
-        if recent_thoughts:
-            summary_lines.append("Últimos pensamientos:")
-            summary_lines.extend(f"  - {t}" for t in recent_thoughts[-3:])
-            summary_lines.append("")
-        if recent_tool_calls:
-            summary_lines.append("Últimas herramientas llamadas:")
-            summary_lines.extend(recent_tool_calls[-5:])
-            summary_lines.append("")
-        if recent_results:
-            summary_lines.append("Últimos resultados:")
-            summary_lines.extend(f"  - {r}" for r in recent_results[-5:])
-            summary_lines.append("")
+        compacted = [
+            msg
+            if msg.get("role") == "system" or index >= keep_from
+            else self._truncate_compaction_message(msg)
+            for index, msg in enumerate(messages)
+        ]
 
         if reason == "bucle":
-            summary_lines.append(
-                "IMPORTANTE: Estás atrapado en un bucle. Cambia tu estrategia "
-                "completamente. Si una herramienta falla, prueba con otra "
-                "diferente o con argumentos distintos. Si no puedes avanzar, "
-                "proporciona una respuesta final explicando qué has logrado "
-                "y qué no has podido completar."
+            guidance = (
+                "\n\nIMPORTANTE: Se detectó un bucle. Cambia de estrategia; si una "
+                "herramienta falla, prueba otra o argumentos distintos. Si no "
+                "puedes avanzar, explica qué lograste y qué queda pendiente."
             )
-
-        summary_text = "\n".join(summary_lines)
-
-        if reason == "bucle":
+            first_user_index = next(
+                (index for index, msg in enumerate(compacted) if msg.get("role") == "user"),
+                None,
+            )
+            if first_user_index is not None and first_user_index < keep_from:
+                first_user = dict(compacted[first_user_index])
+                prior_content = str(first_user.get("content") or "")
+                first_user["content"] = prior_content[: 1024 - len(guidance)] + guidance
+                compacted[first_user_index] = first_user
             self._log(
                 task_id,
                 EventType.LOOP_DETECTED,
@@ -4871,51 +4808,149 @@ class Agent:
                     f"Iniciando compactación del contexto."
                 ),
             )
-        summary_description = "system + user con resumen"
-        if latest_image_message is not None:
-            summary_description += " e imagen"
         self._log(
             task_id,
             EventType.CONTEXT_COMPACTED,
             (
-                f"Contexto compactado: {len(messages)} mensajes → "
-                f"2 mensajes ({summary_description})."
+                f"Contexto compactado: {len(messages)} mensajes conservados; "
+                "las seis últimas iteraciones (si existen) quedan intactas y el historial "
+                "anterior se trunca."
             ),
         )
-
-        merged_text = f"{original_prompt}\n\n{summary_text}"
-        if latest_image_message is None:
-            merged_content: Any = merged_text
-        else:
-            image_parts = [
-                part
-                for part in latest_image_message["content"]
-                if isinstance(part, dict) and part.get("type") == "image_url"
-            ]
-            merged_content = [{"type": "text", "text": merged_text}, *image_parts]
-        merged_user = {**user_msg, "role": "user", "content": merged_content}
-        return [system_msg, merged_user]
+        return compacted
 
     @staticmethod
-    def _split_compaction(content: Any) -> Tuple[Any, str]:
-        """
-        Separa el prompt original del resumen de una compactación previa.
+    def _truncate_compaction_text(text: str, limit: int = 1024) -> str:
+        """Trunca texto antiguo, preservando cabecera/cola y líneas relevantes."""
+        if len(text) <= limit:
+            return text
 
-        Devuelve ``(prompt_original, resumen_previo)``; el resumen es ``""`` si
-        el mensaje nunca se compactó.
-        """
-        if isinstance(content, list):
-            text = " ".join(
-                str(part.get("text", ""))
-                for part in content
-                if isinstance(part, dict) and part.get("type") == "text"
+        signal = re.compile(
+            r"\b(?:error|exception|traceback|status|estado|ruta|path|url|"
+            r"failed|fallo|denied|warning|warn)\b|https?://",
+            re.IGNORECASE,
+        )
+        lines = text.splitlines()
+        important_indices = [
+            index for index, line in enumerate(lines) if signal.search(line)
+        ]
+        if important_indices:
+            indices = sorted({0, *important_indices[-5:], len(lines) - 1})
+            selected: List[str] = []
+            previous_index = -1
+            for index in indices:
+                if previous_index >= 0 and index - previous_index > 1:
+                    selected.append("...[líneas omitidas]...")
+                line = lines[index]
+                if len(line) > 96:
+                    match = signal.search(line)
+                    if match:
+                        start = max(0, match.start() - 40)
+                        end = min(len(line), start + 88)
+                        line = (
+                            ("..." if start else "")
+                            + line[start:end]
+                            + ("..." if end < len(line) else "")
+                        )
+                    else:
+                        line = f"{line[:44]}...[recortado]...{line[-44:]}"
+                selected.append(line)
+                previous_index = index
+            compacted = "\n".join(selected)
+            if len(compacted) <= limit:
+                return compacted
+
+        marker = "\n...[contenido truncado]..."
+        return text[: limit - len(marker)] + marker
+
+    @classmethod
+    def _truncate_compaction_message(
+        cls, message: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Trunca el contenido antiguo sin romper roles ni llamadas a herramientas."""
+        compacted = dict(message)
+        content = message.get("content")
+        if message.get("role") == "tool" and isinstance(content, str):
+            binary_dump = content.startswith("Base64 (") or any(
+                len(line) >= 10
+                and all(char in "0123456789abcdefABCDEF" for char in line[:8])
+                and line[8:10] == "  "
+                for line in content.splitlines()
             )
-        else:
-            text = str(content or "")
-        head, marker, tail = text.partition(f"\n\n{_COMPACTION_MARKER}")
-        if not marker:
-            return text, ""
-        return head, f"{_COMPACTION_MARKER}{tail}"
+            if binary_dump:
+                content = "[Contenido binario omitido durante la compactación.]"
+        if isinstance(content, list):
+            text_parts: List[str] = []
+            has_multimodal = False
+            for part in content:
+                if isinstance(part, dict):
+                    if _multimodal_part_category(part) is not None:
+                        has_multimodal = True
+                    elif part.get("type") == "text":
+                        text_parts.append(str(part.get("text", "")))
+                    else:
+                        text_parts.append(json.dumps(part, ensure_ascii=False, default=str))
+                elif part is not None:
+                    text_parts.append(str(part))
+            content = "\n".join(text_parts)
+            if has_multimodal:
+                omission_note = (
+                    "[Contenido multimodal omitido durante la compactación.]"
+                )
+                available = 1024 - len(omission_note) - 1
+                content = cls._truncate_compaction_text(content, available)
+                content = f"{content}\n{omission_note}" if content else omission_note
+
+        if isinstance(content, str):
+            compacted["content"] = cls._truncate_compaction_text(content)
+        elif content is not None:
+            compacted["content"] = cls._truncate_compaction_text(
+                json.dumps(content, ensure_ascii=False, default=str)
+            )
+
+        tool_calls = message.get("tool_calls")
+        if isinstance(tool_calls, list):
+            compacted_calls = []
+            for tool_call in tool_calls:
+                if not isinstance(tool_call, dict):
+                    compacted_calls.append(tool_call)
+                    continue
+                call_copy = dict(tool_call)
+                function = tool_call.get("function")
+                if isinstance(function, dict):
+                    function_copy = dict(function)
+                    arguments = function.get("arguments")
+                    if isinstance(arguments, (str, dict, list)):
+                        raw_arguments = (
+                            arguments
+                            if isinstance(arguments, str)
+                            else json.dumps(arguments, ensure_ascii=False, default=str)
+                        )
+                        if len(raw_arguments) > 1024:
+                            preview_size = 300
+                            shortened = json.dumps(
+                                {
+                                    "_truncated": True,
+                                    "prefix": raw_arguments[:preview_size],
+                                    "suffix": raw_arguments[-preview_size:],
+                                },
+                                ensure_ascii=False,
+                            )
+                            while len(shortened) > 1024 and preview_size > 0:
+                                preview_size -= 20
+                                shortened = json.dumps(
+                                    {
+                                        "_truncated": True,
+                                        "prefix": raw_arguments[:preview_size],
+                                        "suffix": raw_arguments[-preview_size:],
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            function_copy["arguments"] = shortened
+                    call_copy["function"] = function_copy
+                compacted_calls.append(call_copy)
+            compacted["tool_calls"] = compacted_calls
+        return compacted
 
     # --- Ejecución de tool calls ---
 
@@ -5255,8 +5290,8 @@ class Agent:
                             (
                                 f"Precompactación multimodal al {current_percent}% "
                                 f"(umbral {precompact_threshold}%): eliminados "
-                                f"{removed_summary}; se conserva el más reciente "
-                                f"de cada tipo."
+                                f"{removed_summary}; se conserva el último adjunto "
+                                f"de imagen/audio/vídeo de las 6 últimas iteraciones."
                             ),
                         )
                         self._publish_context_usage(task_id, messages, schema_chars)

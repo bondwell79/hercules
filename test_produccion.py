@@ -271,35 +271,99 @@ class CompactionTests(_Base):
     def test_compaction_never_leaves_consecutive_user_messages(self) -> None:
         task = self.db.create_task("t", "p")
         agent = self.make_agent(_ScriptedLLM([]))
-        compacted = agent._compact_context(task.id, self._messages(), reason="bucle")
+        messages = self._messages()
+        compacted = agent._compact_context(task.id, messages, reason="bucle")
         roles = [m["role"] for m in compacted]
-        self.assertEqual(roles, ["system", "user"])
+        self.assertEqual(roles, [m["role"] for m in messages])
+        self.assertEqual(len(compacted), len(messages))
         self.assertIn("haz algo", compacted[1]["content"])
-        self.assertIn("CONTEXTO COMPACTADO", compacted[1]["content"])
+        self.assertIn("Cambia de estrategia", compacted[1]["content"])
 
-    def test_repeated_compaction_does_not_accumulate_summaries(self) -> None:
+    def test_compaction_preserves_six_latest_iterations_and_truncates_older_history(self) -> None:
         task = self.db.create_task("t", "p")
         agent = self.make_agent(_ScriptedLLM([]))
-        first = agent._compact_context(task.id, self._messages(), reason="bucle")
-        again = first + self._messages()[2:]
-        second = agent._compact_context(task.id, again, reason="bucle")
-        self.assertEqual(second[1]["content"].count("haz algo"), 1)
-        self.assertEqual(second[1]["content"].count("CONTEXTO COMPACTADO:"), 1)
+        error_log = "Build log header\n" + ("normal output\n" * 200)
+        error_log += "ERROR: exception while building\nstatus: 500\nBuild log tail"
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "haz algo"},
+        ]
+        for step in range(1, 9):
+            messages.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "content": f"respuesta-{step} " * 300,
+                        "tool_calls": [
+                            {
+                                "id": str(step),
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": '{"path":"' + ("x" * 1500) + '"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(step),
+                        "content": (
+                            error_log
+                            if step == 1
+                            else "Base64 (2 bytes): " + ("A" * 1500)
+                            if step == 2
+                            else f"resultado-{step} " * 300
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": f"adjunto del paso {step} " * 100},
+                            {"type": "image_url", "image_url": {"url": f"image-{step}"}},
+                        ],
+                    },
+                ]
+            )
+
+        keep_from = [
+            index for index, message in enumerate(messages)
+            if message["role"] == "assistant"
+        ][-6]
+        compacted = agent._compact_context(task.id, messages, reason="exceso_contexto")
+
+        self.assertEqual(len(compacted), len(messages))
+        self.assertEqual([message["role"] for message in compacted], [m["role"] for m in messages])
+        self.assertEqual(compacted[keep_from:], messages[keep_from:])
+        self.assertLessEqual(len(compacted[2]["content"]), 1024)
+        self.assertLessEqual(
+            len(compacted[2]["tool_calls"][0]["function"]["arguments"]), 1024
+        )
+        self.assertLessEqual(len(compacted[3]["content"]), 1024)
+        self.assertIn("Build log header", compacted[3]["content"])
+        self.assertIn("ERROR: exception while building", compacted[3]["content"])
+        self.assertIn("status: 500", compacted[3]["content"])
+        self.assertIn("Build log tail", compacted[3]["content"])
+        self.assertIn("multimodal omitido", compacted[4]["content"])
+        self.assertNotIn("image_url", compacted[4]["content"])
+        self.assertLessEqual(len(compacted[4]["content"]), 1024)
+        self.assertIn("binario omitido", compacted[6]["content"])
 
     def test_compaction_keeps_latest_image_in_user_message(self) -> None:
         task = self.db.create_task("t", "p")
         agent = self.make_agent(_ScriptedLLM([]))
         messages = self._messages() + [ga._image_message("data:image/png;base64,AAAA")]
         compacted = agent._compact_context(task.id, messages, reason="exceso_contexto")
-        self.assertEqual([m["role"] for m in compacted], ["system", "user"])
-        kinds = [p["type"] for p in compacted[1]["content"]]
+        self.assertEqual(len(compacted), len(messages))
+        kinds = [p["type"] for p in compacted[-1]["content"]]
         self.assertEqual(kinds, ["text", "image_url"])
 
-    def test_precompaction_keeps_latest_attachment_of_each_type(self) -> None:
+    def test_precompaction_keeps_only_latest_media_attachment(self) -> None:
         agent = self.make_agent(_ScriptedLLM([]))
         messages = [
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "haz algo"},
+            {"role": "assistant", "content": "paso 1"},
             {
                 "role": "user",
                 "content": [
@@ -309,6 +373,7 @@ class CompactionTests(_Base):
                     {"type": "binary", "data": "binario-antiguo"},
                 ],
             },
+            {"role": "assistant", "content": "paso 2"},
             {
                 "role": "user",
                 "content": [
@@ -318,6 +383,7 @@ class CompactionTests(_Base):
                     {"type": "image_url", "image_url": {"url": "fotograma-2"}},
                 ],
             },
+            {"role": "assistant", "content": "paso 3"},
             {
                 "role": "user",
                 "content": [
@@ -332,17 +398,96 @@ class CompactionTests(_Base):
 
         self.assertEqual(
             removed,
-            {"image": 1, "audio": 1, "video": 1, "binary": 1},
+            {"image": 2, "audio": 1, "video": 3, "binary": 1},
         )
-        self.assertEqual(
-            compacted[4]["content"][0]["image_url"]["url"], "imagen-reciente"
-        )
-        self.assertEqual(compacted[4]["content"][1]["data"], "audio-reciente")
-        self.assertEqual(compacted[4]["content"][2]["data"], "binario-reciente")
+        retained_media = [
+            part
+            for message in compacted
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+            if isinstance(part, dict)
+            and ga._multimodal_part_category(part) in {"image", "audio", "video"}
+        ]
+        self.assertEqual(len(retained_media), 1)
+        self.assertEqual(retained_media[0]["data"], "audio-reciente")
+
+    def test_precompaction_drops_media_older_than_six_model_steps(self) -> None:
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "haz algo"},
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "vieja"}}]},
+        ]
+        for step in range(1, 8):
+            messages.append({"role": "assistant", "content": f"paso {step}"})
+
+        compacted, removed = ga.Agent._precompact_multimodal_context(messages)
+
+        self.assertEqual(removed, {"image": 1})
+        retained_media = [
+            part
+            for message in compacted
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+            if isinstance(part, dict)
+            and ga._multimodal_part_category(part) in {"image", "audio", "video"}
+        ]
+        self.assertEqual(retained_media, [])
+
+    def test_precompaction_includes_sixth_latest_model_step(self) -> None:
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "haz algo"},
+        ]
+        for step in range(1, 8):
+            messages.append({"role": "assistant", "content": f"paso {step}"})
+            if step == 2:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_audio", "input_audio": {"data": "audio"}}
+                        ],
+                    }
+                )
+
+        compacted, removed = ga.Agent._precompact_multimodal_context(messages)
+
+        self.assertEqual(removed, {})
+        retained_media = [
+            part
+            for message in compacted
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+            if isinstance(part, dict)
+            and ga._multimodal_part_category(part) in {"image", "audio", "video"}
+        ]
+        self.assertEqual(len(retained_media), 1)
+        self.assertEqual(retained_media[0]["input_audio"]["data"], "audio")
+
+    def test_precompaction_keeps_video_frame_group_as_one_latest_attachment(self) -> None:
+        messages = [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "imagen"}}]},
+            {"role": "assistant", "content": "paso 1"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Fotograma 1 en 00:00:01.000"},
+                    {"type": "image_url", "image_url": {"url": "fotograma-1"}},
+                    {"type": "text", "text": "Fotograma 2 en 00:00:02.000"},
+                    {"type": "image_url", "image_url": {"url": "fotograma-2"}},
+                ],
+            },
+        ]
+
+        compacted, removed = ga.Agent._precompact_multimodal_context(messages)
+
+        self.assertEqual(removed, {"image": 1})
         frame_urls = [
             part["image_url"]["url"]
-            for part in compacted[3]["content"]
-            if part.get("type") == "image_url"
+            for message in compacted
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+            if isinstance(part, dict) and part.get("type") == "image_url"
         ]
         self.assertEqual(frame_urls, ["fotograma-1", "fotograma-2"])
 
@@ -549,7 +694,10 @@ class CompactionTests(_Base):
         agent.run(task)
         self.assertEqual(self.db.get_task(task.id).status, ga.TaskStatus.COMPLETED)
         retry_messages = llm.calls[-1]
-        self.assertEqual([m["role"] for m in retry_messages], ["system", "user"])
+        self.assertEqual(
+            [m["role"] for m in retry_messages],
+            ["system", "user", "assistant", "tool"],
+        )
 
     def test_huge_tool_output_is_trimmed_for_context(self) -> None:
         text = "y" * 500_000
