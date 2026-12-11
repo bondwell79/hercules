@@ -257,6 +257,72 @@ class AgentPauseTests(_Base):
         self.assertFalse(thread.is_alive())
         self.assertEqual(self.db.get_task(task.id).status, ga.TaskStatus.COMPLETED)
 
+    def test_continuation_restores_previous_instructions_and_answer(self) -> None:
+        llm = _ScriptedLLM([])
+        agent = self.make_agent(llm)
+        task = self.db.create_task("continuación", "Preparar el informe")
+        self.db.update_task_status(
+            task.id, ga.TaskStatus.COMPLETED, final_answer="Resultado previo"
+        )
+        self.db.add_history(
+            task.id,
+            ga.EventType.CONTINUATION_INSTRUCTION,
+            "Añade una tabla",
+        )
+        self.db.add_history(
+            task.id,
+            ga.EventType.FINAL_ANSWER,
+            "Informe con tabla",
+        )
+        task = self.db.get_task(task.id)
+
+        agent.run(task, continuation_prompt="Incluye una conclusión")
+
+        messages = llm.calls[0]
+        self.assertEqual(
+            [(message["role"], message.get("content")) for message in messages[1:]],
+            [
+                ("user", "Preparar el informe"),
+                ("user", "Añade una tabla"),
+                ("assistant", "Informe con tabla"),
+                ("user", "Incluye una conclusión"),
+            ],
+        )
+        self.assertEqual(self.db.get_task(task.id).status, ga.TaskStatus.COMPLETED)
+        self.assertTrue(
+            any(
+                entry.event_type == ga.EventType.CONTINUATION_INSTRUCTION
+                and entry.content == "Incluye una conclusión"
+                for entry in self.db.get_history(task.id)
+            )
+        )
+
+    def test_continuation_persists_parent_answer_in_history(self) -> None:
+        llm = _ScriptedLLM([])
+        task = self.db.create_task("continuación", "Preparar el informe")
+        self.db.update_task_status(
+            task.id, ga.TaskStatus.COMPLETED, final_answer="Resultado previo"
+        )
+
+        self.make_agent(llm).run(
+            self.db.get_task(task.id), continuation_prompt="Añade una conclusión"
+        )
+
+        self.assertEqual(
+            [(message["role"], message.get("content")) for message in llm.calls[0][1:]],
+            [
+                ("user", "Preparar el informe"),
+                ("assistant", "Resultado previo"),
+                ("user", "Añade una conclusión"),
+            ],
+        )
+        self.assertEqual(
+            [entry.event_type for entry in self.db.get_history(task.id)].count(
+                ga.EventType.FINAL_ANSWER
+            ),
+            2,
+        )
+
 
 class EndpointWarningTests(_Base):
     def test_agent_marks_task_failed_and_notifies_gui(self) -> None:

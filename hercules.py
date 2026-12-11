@@ -1204,6 +1204,7 @@ class EventType(str, Enum):
     LOOP_DETECTED = "loop_detected"
     CONTEXT_COMPACTED = "context_compacted"
     CONTEXT_OVERFLOW = "context_overflow"
+    CONTINUATION_INSTRUCTION = "continuation_instruction"
     SUBTASK_CREATED = "subtask_created"
     SUBTASK_STARTED = "subtask_started"
     SUBTASK_COMPLETED = "subtask_completed"
@@ -5246,6 +5247,7 @@ class Agent:
         task: Task,
         cancel_event: Optional[threading.Event] = None,
         pause_event: Optional[threading.Event] = None,
+        continuation_prompt: Optional[str] = None,
     ) -> None:
         """Ejecuta el bucle de razonamiento para una tarea."""
         if task.id is None:
@@ -5255,11 +5257,14 @@ class Agent:
         if cancel_event is not None and cancel_event.is_set():
             self._set_status(task_id, TaskStatus.CANCELLED)
             return
-        self._set_status(task_id, TaskStatus.IN_PROGRESS)
-        self._log(
+        continuation_prompt = continuation_prompt.strip() if continuation_prompt else None
+        continuation_history = (
+            self.db.get_history(task_id) if continuation_prompt is not None else []
+        )
+        self._set_status(
             task_id,
-            EventType.INFO,
-            f"Tarea creada. Prompt: {task.prompt}",
+            TaskStatus.IN_PROGRESS,
+            final_answer="" if continuation_prompt is not None else None,
         )
 
         extra_system_prompt = getattr(
@@ -5272,6 +5277,30 @@ class Agent:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": task.prompt},
         ]
+        if continuation_prompt is None:
+            self._log(
+                task_id,
+                EventType.INFO,
+                f"Tarea creada. Prompt: {task.prompt}",
+            )
+        else:
+            has_previous_answer = False
+            for entry in continuation_history:
+                event_type = getattr(entry.event_type, "value", entry.event_type)
+                if event_type == EventType.CONTINUATION_INSTRUCTION.value:
+                    messages.append({"role": "user", "content": entry.content})
+                elif event_type == EventType.FINAL_ANSWER.value:
+                    messages.append({"role": "assistant", "content": entry.content})
+                    has_previous_answer = True
+            if not has_previous_answer and task.final_answer:
+                messages.append({"role": "assistant", "content": task.final_answer})
+                self._log(task_id, EventType.FINAL_ANSWER, task.final_answer)
+            messages.append({"role": "user", "content": continuation_prompt})
+            self._log(
+                task_id,
+                EventType.CONTINUATION_INSTRUCTION,
+                continuation_prompt,
+            )
 
         final_answer: Optional[str] = None
         # Contador de iteraciones sin tool_calls para detectar modelos que ignoran tools.
@@ -5976,6 +6005,7 @@ EVENT_LABELS = {
     EventType.LOOP_DETECTED.value: "🔁 Bucle detectado",
     EventType.CONTEXT_COMPACTED.value: "🗜 Contexto compactado",
     EventType.CONTEXT_OVERFLOW.value: "⚠ Desbordamiento de contexto",
+    EventType.CONTINUATION_INSTRUCTION.value: "📝 Nueva instrucción",
     EventType.SUBTASK_CREATED.value: "➕ Subtarea creada",
     EventType.SUBTASK_STARTED.value: "▶ Subtarea iniciada",
     EventType.SUBTASK_COMPLETED.value: "✔ Subtarea completada",

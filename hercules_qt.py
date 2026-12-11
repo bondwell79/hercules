@@ -2228,6 +2228,7 @@ class QtDashboard(QMainWindow):
         et = self.core.EventType
         return {
             et.THOUGHT.value: "ui_thought_fg",
+            et.CONTINUATION_INSTRUCTION.value: "ui_thought_fg",
             et.FINAL_ANSWER.value: "ui_final_answer_fg",
             et.ERROR.value: "ui_error_fg",
             et.CONTEXT_COMPACTED.value: "ui_context_compacted_fg",
@@ -2294,6 +2295,28 @@ class QtDashboard(QMainWindow):
             f"{percent}% ({usage['tokens_used']}/{usage['max_tokens']} tokens)"
         )
 
+    def _ask_task_action(self) -> Optional[str]:
+        dialog = QMessageBox(
+            QMessageBox.Icon.Question,
+            "Tarea terminada",
+            "¿Continuar con la tarea o crear una nueva?",
+            QMessageBox.StandardButton.NoButton,
+            self,
+        )
+        continue_button = dialog.addButton(
+            "Continuar con la tarea", QMessageBox.ButtonRole.AcceptRole
+        )
+        new_button = dialog.addButton(
+            "Crear una nueva", QMessageBox.ButtonRole.ActionRole
+        )
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.exec()
+        if dialog.clickedButton() is continue_button:
+            return "continue"
+        if dialog.clickedButton() is new_button:
+            return "new"
+        return None
+
     def _execute_task(self) -> None:
         if self._active_task_thread is not None and self._active_task_thread.is_alive():
             self._toggle_task_pause()
@@ -2302,15 +2325,36 @@ class QtDashboard(QMainWindow):
         if not prompt:
             self.statusBar().showMessage("Escribe una instrucción antes de ejecutar.", 4000)
             return
-        title = prompt.splitlines()[0][:80]
-        task = self.db.create_task(
-            title=title,
-            prompt=prompt,
-            tool_profile=self.tool_profile_combo.currentText(),
+        task = None
+        continuation_prompt = None
+        selected_task = (
+            self.db.get_task(self.selected_task_id)
+            if self.selected_task_id is not None
+            else None
         )
+        if (
+            selected_task is not None
+            and selected_task.parent_task_id is None
+            and selected_task.status == self.core.TaskStatus.COMPLETED
+        ):
+            action = self._ask_task_action()
+            if action is None:
+                return
+            if action == "continue":
+                task = selected_task
+                continuation_prompt = prompt
+        if task is None:
+            title = prompt.splitlines()[0][:80]
+            task = self.db.create_task(
+                title=title,
+                prompt=prompt,
+                tool_profile=self.tool_profile_combo.currentText(),
+            )
         self.prompt_edit.clear()
         self._follow_active_task = True
         self._refresh_task_lists()
+        if continuation_prompt is not None:
+            self._context_usage.pop(task.id or -1, None)
         self._select_task(task.id)
         cancel_event = threading.Event()
         pause_event = threading.Event()
@@ -2324,11 +2368,19 @@ class QtDashboard(QMainWindow):
 
         def run_task() -> None:
             try:
-                self.orchestrator.run(
-                    task,
-                    cancel_event=cancel_event,
-                    pause_event=pause_event,
-                )
+                if continuation_prompt is None:
+                    self.orchestrator.run(
+                        task,
+                        cancel_event=cancel_event,
+                        pause_event=pause_event,
+                    )
+                else:
+                    self.agent.run(
+                        task,
+                        cancel_event=cancel_event,
+                        pause_event=pause_event,
+                        continuation_prompt=continuation_prompt,
+                    )
             except Exception:
                 # Sin consola (build Nuitka) print_exc no deja rastro: se
                 # registra también en el log de aplicación.
