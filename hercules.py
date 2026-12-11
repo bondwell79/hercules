@@ -4793,19 +4793,25 @@ class Agent:
 
         if reason == "bucle":
             guidance = (
-                "\n\nIMPORTANTE: Se detectó un bucle. Cambia de estrategia; si una "
+                "IMPORTANTE: Se detectó un bucle. Cambia de estrategia; si una "
                 "herramienta falla, prueba otra o argumentos distintos. Si no "
                 "puedes avanzar, explica qué lograste y qué queda pendiente."
             )
-            first_user_index = next(
-                (index for index, msg in enumerate(compacted) if msg.get("role") == "user"),
-                None,
-            )
-            if first_user_index is not None and first_user_index < keep_from:
-                first_user = dict(compacted[first_user_index])
-                prior_content = str(first_user.get("content") or "")
-                first_user["content"] = prior_content[: 1024 - len(guidance)] + guidance
-                compacted[first_user_index] = first_user
+            if compacted and compacted[-1].get("role") == "user":
+                last_user = dict(compacted[-1])
+                prior_content = last_user.get("content")
+                if isinstance(prior_content, list):
+                    last_user["content"] = [
+                        *prior_content,
+                        {"type": "text", "text": guidance},
+                    ]
+                elif isinstance(prior_content, str) and prior_content:
+                    last_user["content"] = f"{prior_content}\n\n{guidance}"
+                else:
+                    last_user["content"] = guidance
+                compacted[-1] = last_user
+            else:
+                compacted.append({"role": "user", "content": guidance})
             self._log(
                 task_id,
                 EventType.LOOP_DETECTED,

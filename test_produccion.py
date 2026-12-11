@@ -274,10 +274,31 @@ class CompactionTests(_Base):
         messages = self._messages()
         compacted = agent._compact_context(task.id, messages, reason="bucle")
         roles = [m["role"] for m in compacted]
-        self.assertEqual(roles, [m["role"] for m in messages])
+        self.assertEqual(roles, [m["role"] for m in messages] + ["user"])
+        self.assertEqual(len(compacted), len(messages) + 1)
+        self.assertEqual(compacted[1]["content"], "haz algo")
+        self.assertIn("Cambia de estrategia", compacted[-1]["content"])
+
+    def test_loop_guidance_is_added_to_trailing_multimodal_user_message(self) -> None:
+        task = self.db.create_task("t", "p")
+        agent = self.make_agent(_ScriptedLLM([]))
+        latest_user_message = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "adjunto reciente"},
+                {"type": "image_url", "image_url": {"url": "image-latest"}},
+            ],
+        }
+        messages = self._messages() + [latest_user_message]
+
+        compacted = agent._compact_context(task.id, messages, reason="bucle")
+
         self.assertEqual(len(compacted), len(messages))
-        self.assertIn("haz algo", compacted[1]["content"])
-        self.assertIn("Cambia de estrategia", compacted[1]["content"])
+        self.assertEqual(compacted[-1]["role"], "user")
+        self.assertEqual(len(compacted[-1]["content"]), 3)
+        self.assertEqual(compacted[-1]["content"][1], latest_user_message["content"][1])
+        self.assertIn("Cambia de estrategia", compacted[-1]["content"][2]["text"])
+        self.assertEqual(len(latest_user_message["content"]), 2)
 
     def test_compaction_preserves_six_latest_iterations_and_truncates_older_history(self) -> None:
         task = self.db.create_task("t", "p")
