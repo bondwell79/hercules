@@ -27,7 +27,7 @@ Antes de enviar un PR:
 python test_global.py
 ```
 
-Ejecuta las 8 suites (resiliencia, funcionamiento, subtareas, imports/widgets/layout de UI, barra de título y diálogo de bienvenida); todas deben pasar al 100%. Añade tests para cualquier bug que corrijas.
+Ejecuta las 11 suites registradas en `test_global.py`; todas deben pasar al 100%. Añade tests para cualquier bug que corrijas.
 
 Si añades una suite nueva, regístrala en la lista `SUITES` de `test_global.py`.
 

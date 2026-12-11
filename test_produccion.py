@@ -234,6 +234,30 @@ class _Base(unittest.TestCase):
         return ga.Agent(self.db, llm, ga.ToolsRegistry(), self.permissions, self.ui_queue)
 
 
+class AgentPauseTests(_Base):
+    def test_agent_waits_for_resume_before_calling_llm(self) -> None:
+        llm = _ScriptedLLM([_ScriptedLLM._final("Terminado")])
+        agent = self.make_agent(llm)
+        task = self.db.create_task("pausa", "esperar")
+        pause_event = threading.Event()
+        pause_event.set()
+
+        thread = threading.Thread(
+            target=agent.run,
+            args=(task,),
+            kwargs={"pause_event": pause_event},
+            daemon=True,
+        )
+        thread.start()
+        time.sleep(0.15)
+        self.assertEqual(llm.calls, [])
+
+        pause_event.clear()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.db.get_task(task.id).status, ga.TaskStatus.COMPLETED)
+
+
 class EndpointWarningTests(_Base):
     def test_agent_marks_task_failed_and_notifies_gui(self) -> None:
         from unittest.mock import Mock

@@ -2,6 +2,7 @@
 
 import os
 import sys
+import threading
 import tempfile
 import types
 from pathlib import Path
@@ -81,6 +82,19 @@ class DashboardWidgetTests(TestCase):
         self.assertFalse(hasattr(self.window, "file_tree"))
         self.assertIsInstance(self.window.web_view, QWebEngineView)
         self.assertEqual(self.window.windowTitle(), f"Hercules {hercules.VERSION}")
+
+    def test_execute_button_toggles_pause_and_resume_while_running(self):
+        pause_event = threading.Event()
+        self.window._active_task_pause_event = pause_event
+        self.window._active_task_thread = types.SimpleNamespace(is_alive=lambda: True)
+
+        self.window.execute_button.click()
+        self.assertTrue(pause_event.is_set())
+        self.assertEqual(self.window.execute_button.text(), "▶ Reanudar")
+
+        self.window.execute_button.click()
+        self.assertFalse(pause_event.is_set())
+        self.assertEqual(self.window.execute_button.text(), "⏸ Pausar")
 
 
 if __name__ == "__main__":

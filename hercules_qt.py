@@ -1643,6 +1643,7 @@ class QtDashboard(QMainWindow):
         self.selected_task_id: Optional[int] = None
         self._follow_active_task = True
         self._active_task_cancel_event: Optional[threading.Event] = None
+        self._active_task_pause_event: Optional[threading.Event] = None
         self._active_task_thread: Optional[threading.Thread] = None
         self._endpoint_warning_shown = False
         self._context_usage: Dict[int, Dict[str, int]] = {}
@@ -2295,6 +2296,7 @@ class QtDashboard(QMainWindow):
 
     def _execute_task(self) -> None:
         if self._active_task_thread is not None and self._active_task_thread.is_alive():
+            self._toggle_task_pause()
             return
         prompt = self.prompt_edit.toPlainText().strip()
         if not prompt:
@@ -2311,15 +2313,22 @@ class QtDashboard(QMainWindow):
         self._refresh_task_lists()
         self._select_task(task.id)
         cancel_event = threading.Event()
+        pause_event = threading.Event()
         self._active_task_cancel_event = cancel_event
+        self._active_task_pause_event = pause_event
         self._endpoint_warning_shown = False
-        self.execute_button.setEnabled(False)
+        self.execute_button.setText("⏸ Pausar")
+        self.execute_button.setEnabled(True)
         self.abort_button.setEnabled(True)
         self.context_bar.set_generating(True)
 
         def run_task() -> None:
             try:
-                self.orchestrator.run(task, cancel_event=cancel_event)
+                self.orchestrator.run(
+                    task,
+                    cancel_event=cancel_event,
+                    pause_event=pause_event,
+                )
             except Exception:
                 # Sin consola (build Nuitka) print_exc no deja rastro: se
                 # registra también en el log de aplicación.
@@ -2336,10 +2345,25 @@ class QtDashboard(QMainWindow):
         )
         self._active_task_thread.start()
 
+    def _toggle_task_pause(self) -> None:
+        pause_event = self._active_task_pause_event
+        if pause_event is None:
+            return
+        if pause_event.is_set():
+            pause_event.clear()
+            self.execute_button.setText("⏸ Pausar")
+            self.statusBar().showMessage("Tarea reanudada.", 4000)
+        else:
+            pause_event.set()
+            self.execute_button.setText("▶ Reanudar")
+            self.statusBar().showMessage("Pausa solicitada; se detendrá al terminar el paso actual.")
+
     def _abort_task(self) -> None:
         if self._active_task_cancel_event is not None:
             self._active_task_cancel_event.set()
             self._show_workspace_in_browser()
+            self.execute_button.setText("Cancelando…")
+            self.execute_button.setEnabled(False)
             self.abort_button.setEnabled(False)
             self.statusBar().showMessage("Cancelación solicitada…")
 
@@ -2349,7 +2373,9 @@ class QtDashboard(QMainWindow):
             and self._active_task_cancel_event.is_set()
         )
         self._active_task_cancel_event = None
+        self._active_task_pause_event = None
         self._active_task_thread = None
+        self.execute_button.setText("▶ Ejecutar")
         self.execute_button.setEnabled(True)
         self.abort_button.setEnabled(False)
         self.context_bar.set_generating(False)
@@ -2702,6 +2728,8 @@ class QtDashboard(QMainWindow):
     def closeEvent(self, event: Any) -> None:
         if self._active_task_cancel_event is not None:
             self._active_task_cancel_event.set()
+        if self._active_task_pause_event is not None:
+            self._active_task_pause_event.clear()
         # Las tareas paralelas son hilos daemon: se cancelan y se espera un
         # momento para que dejen su estado final en la BD antes de salir.
         self.agent.parallel.cancel_all()

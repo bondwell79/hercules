@@ -4181,6 +4181,19 @@ class _ParallelRun:
     task: Task
     cancel: threading.Event
     done: threading.Event
+    pause: Optional[threading.Event] = None
+
+
+def _wait_for_resume(
+    pause_event: Optional[threading.Event],
+    cancel_event: Optional[threading.Event],
+) -> bool:
+    """Espera cooperativamente mientras la tarea está pausada."""
+    while pause_event is not None and pause_event.is_set():
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        time.sleep(0.1)
+    return cancel_event is None or not cancel_event.is_set()
 
 
 class ParallelTaskManager:
@@ -4256,6 +4269,7 @@ class ParallelTaskManager:
         spawner_id: int,
         prompt: str,
         parent_cancel: Optional[threading.Event] = None,
+        parent_pause: Optional[threading.Event] = None,
     ) -> Task:
         """Crea la tarea hija y la lanza en segundo plano sin bloquear."""
         agent = self._agent
@@ -4279,7 +4293,7 @@ class ParallelTaskManager:
                 tool_profile=tool_profile,
             )
             assert task.id is not None
-            run = _ParallelRun(task, threading.Event(), threading.Event())
+            run = _ParallelRun(task, threading.Event(), threading.Event(), parent_pause)
             if parent_cancel is not None and parent_cancel.is_set():
                 run.cancel.set()
             self._runs.setdefault(spawner_id, []).append(run)
@@ -4322,7 +4336,10 @@ class ParallelTaskManager:
                 EventType.SUBTASK_STARTED,
                 f"▶ Iniciando tarea paralela #{task.id} — {task.subtask_name}",
             )
-            agent.run(task, cancel_event=run.cancel)
+            if run.pause is None:
+                agent.run(task, cancel_event=run.cancel)
+            else:
+                agent.run(task, cancel_event=run.cancel, pause_event=run.pause)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("Error en la tarea paralela %s", task.id)
             try:
@@ -4498,6 +4515,7 @@ class Agent:
         task_id: int,
         arguments: Dict[str, Any],
         cancel_event: Optional[threading.Event],
+        pause_event: Optional[threading.Event] = None,
     ) -> str:
         if self.parallel.is_parallel_task(task_id):
             return (
@@ -4507,7 +4525,7 @@ class Agent:
         prompt = str(arguments.get("prompt") or "").strip()
         if not prompt:
             return "ERROR: el argumento 'prompt' es obligatorio y no puede estar vacío."
-        child = self.parallel.spawn(task_id, prompt, cancel_event)
+        child = self.parallel.spawn(task_id, prompt, cancel_event, pause_event)
         return (
             f"OK: tarea paralela #{child.id} lanzada en segundo plano "
             f"(máximo {self.parallel.max_parallel} simultáneas). Puedes seguir "
@@ -4981,6 +4999,7 @@ class Agent:
         task_id: int,
         call: ToolCall,
         cancel_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
     ) -> ToolResult:
         task = self.db.get_task(task_id)
         tool_profile = task.tool_profile if task is not None else "global"
@@ -5040,7 +5059,9 @@ class Agent:
         media_images: List[Tuple[str, str]] = []
         try:
             if tool.name == SPAWN_PARALLEL_TOOL:
-                output = self._spawn_parallel(task_id, call.arguments, cancel_event)
+                output = self._spawn_parallel(
+                    task_id, call.arguments, cancel_event, pause_event
+                )
             elif tool.name == WAIT_PARALLEL_TOOL:
                 output = self._wait_parallel(task_id, call.arguments, cancel_event)
             elif tool.name == HTTP_SERVER_TOOL:
@@ -5224,6 +5245,7 @@ class Agent:
         self,
         task: Task,
         cancel_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
     ) -> None:
         """Ejecuta el bucle de razonamiento para una tarea."""
         if task.id is None:
@@ -5277,7 +5299,7 @@ class Agent:
         overflow_retries = 0
         try:
             for iteration in range(1, MAX_ITERATIONS + 1):
-                if cancel_event is not None and cancel_event.is_set():
+                if not _wait_for_resume(pause_event, cancel_event):
                     self._log(task_id, EventType.INFO, "Tarea abortada por el usuario.")
                     self._set_status(task_id, TaskStatus.CANCELLED)
                     return
@@ -5399,7 +5421,7 @@ class Agent:
                     self._set_status(task_id, TaskStatus.FAILED)
                     return
 
-                if cancel_event is not None and cancel_event.is_set():
+                if not _wait_for_resume(pause_event, cancel_event):
                     self._log(task_id, EventType.INFO, "Tarea abortada por el usuario.")
                     self._set_status(task_id, TaskStatus.CANCELLED)
                     return
@@ -5569,15 +5591,14 @@ class Agent:
                             f"Argumentos: {json.dumps(tc.arguments, ensure_ascii=False, indent=2)}"
                         ),
                     )
-                    if cancel_event is not None and cancel_event.is_set():
+                    if not _wait_for_resume(pause_event, cancel_event):
                         self._log(task_id, EventType.INFO, "Tarea abortada por el usuario.")
                         self._set_status(task_id, TaskStatus.CANCELLED)
                         return
-                    result = self._execute_tool_call(
-                        task_id,
-                        tc,
-                        cancel_event=cancel_event,
-                    )
+                    tool_kwargs: Dict[str, Any] = {"cancel_event": cancel_event}
+                    if pause_event is not None:
+                        tool_kwargs["pause_event"] = pause_event
+                    result = self._execute_tool_call(task_id, tc, **tool_kwargs)
                     messages.append(
                         {
                             "role": "tool",
@@ -5690,6 +5711,7 @@ class TaskOrchestrator:
         self,
         parent_task: Task,
         cancel_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
     ) -> None:
         """
         Ejecuta secuencialmente el plan declarado en ``subtareas.ini``.
@@ -5702,7 +5724,7 @@ class TaskOrchestrator:
         if parent_task.id is None:
             return
         try:
-            self._run_plan(parent_task, cancel_event)
+            self._run_plan(parent_task, cancel_event, pause_event)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("Error inesperado orquestando la tarea %s", parent_task.id)
             self._abort_after_error(parent_task.id, exc)
@@ -5729,6 +5751,7 @@ class TaskOrchestrator:
         self,
         parent_task: Task,
         cancel_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
     ) -> None:
         parent_id = parent_task.id
         assert parent_id is not None
@@ -5753,7 +5776,7 @@ class TaskOrchestrator:
         context: Dict[str, str] = {"user_prompt": parent_task.prompt}
         latest_output = ""
         for name, template in plan:
-            if cancel_event is not None and cancel_event.is_set():
+            if not _wait_for_resume(pause_event, cancel_event):
                 self._cancel_parent(parent_id, "Tarea abortada por el usuario.")
                 return
 
@@ -5763,7 +5786,7 @@ class TaskOrchestrator:
                 prompt=_format_subtask_prompt(template, context),
                 name=name,
             )
-            output = self._run_subtask(task, cancel_event)
+            output = self._run_subtask(task, cancel_event, pause_event)
             if output is None:
                 if cancel_event is not None and cancel_event.is_set():
                     self._cancel_parent(parent_id, "Tarea abortada por el usuario.")
@@ -5776,7 +5799,10 @@ class TaskOrchestrator:
             context[name.upper()] = output
             context[name.lower()] = output
 
-        self._complete_parent(parent_id, latest_output)
+        if _wait_for_resume(pause_event, cancel_event):
+            self._complete_parent(parent_id, latest_output)
+        else:
+            self._cancel_parent(parent_id, "Tarea abortada por el usuario.")
 
     # --- Helpers internos ---
 
@@ -5819,6 +5845,7 @@ class TaskOrchestrator:
         self,
         task: Task,
         cancel_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
     ) -> Optional[str]:
         """
         Ejecuta una subtarea usando el Agent y devuelve su ``final_answer``.
@@ -5836,10 +5863,14 @@ class TaskOrchestrator:
         # El Agent.run() se ejecuta en el hilo del orquestador (que ya es
         # un hilo separado lanzado por el dashboard). Bloqueamos aquí
         # hasta que la subtarea termine.
-        if cancel_event is None:
+        if cancel_event is None and pause_event is None:
             self.agent.run(task)
-        else:
+        elif pause_event is None:
             self.agent.run(task, cancel_event=cancel_event)
+        else:
+            self.agent.run(
+                task, cancel_event=cancel_event, pause_event=pause_event
+            )
         # Releer la tarea para obtener el estado y respuesta final.
         updated = self.db.get_task(task.id)
         if updated is None:
