@@ -2332,6 +2332,8 @@ class QtDashboard(QMainWindow):
             if self.selected_task_id is not None
             else None
         )
+        if selected_task is not None and selected_task.parent_task_id is not None:
+            selected_task = self.db.get_task(selected_task.parent_task_id)
         if (
             selected_task is not None
             and selected_task.parent_task_id is None

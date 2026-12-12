@@ -109,8 +109,16 @@ class DashboardWidgetTests(TestCase):
             final_answer="Resultado previo",
             tool_profile="global",
         )
+        finished_subtask = types.SimpleNamespace(
+            id=19,
+            parent_task_id=completed.id,
+            status=hercules.TaskStatus.COMPLETED,
+        )
         self.window.db = types.SimpleNamespace(
-            get_task=lambda _task_id: completed,
+            get_task=lambda task_id: {
+                completed.id: completed,
+                finished_subtask.id: finished_subtask,
+            }.get(task_id),
             get_history=lambda _task_id: [],
         )
         self.window._refresh_task_lists = Mock()
@@ -118,7 +126,7 @@ class DashboardWidgetTests(TestCase):
         self.window._ask_task_action = Mock(return_value="continue")
         self.window.agent.run = Mock()
         self.window.orchestrator = types.SimpleNamespace(run=Mock())
-        self.window.selected_task_id = completed.id
+        self.window.selected_task_id = finished_subtask.id
         self.window.prompt_edit.setPlainText("Añade una conclusión")
 
         self.window._execute_task()
